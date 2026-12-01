@@ -9,6 +9,7 @@
 #define START (MCU + 0xf000)
 #define GICD 0xf1001000UL
 #define GICC 0xf1002000UL
+#define DMX 0xf9c00000UL
 #define SIP 0xc2003798U
 #define OFF 1U
 #define ON 0U
@@ -459,10 +460,219 @@ static int feature(u32 fid)
 	default: return -1;
 	}
 }
+/* ---- ADVCA key ladder + DMX key-group service (secure state only) ----
+ * ---- ADVCA 密钥梯 + DMX 密钥组服务（只能在安全态做）----
+ *
+ * 下面这些操作普通内核驱动做不到：相关寄存器被安全滤波（写下去会被静默丢弃），
+ * 而且控制字永远不会出现在 CPU 可见的总线上，所以解密必须在安全世界内完成，
+ * 结果直接落进解扰器的密钥 RAM。
+ * None of this can be done by an ordinary kernel driver: the registers are
+ * secure-filtered (writes are dropped silently) and the control word never
+ * becomes visible to the CPU, so the decryption has to finish inside the
+ * secure world and land directly in the demux key RAM.
+ *
+ *   cmd0  status: CA_STATE, CA_CONFIG, OTP_PV1                        (read)
+ *   cmd0  状态：CA_STATE / CA_CONFIG / OTP_PV1（只读，不含任何密钥）
+ *   cmd1  load a 16-byte session key into the ladder
+ *   cmd1  装载 16 字节会话密钥：KL_SEC_EN + 两次 MISC 传输；
+ *         MISC_CTRL=0 表示 TDES、密钥梯第 3 级
+ *   cmd2  decrypt the card's 16-byte cipher CW into demux key group
+ *         key_addr = slot*2 + parity; the plaintext never leaves the block.
+ *   cmd2  把卡给的 16 字节密文 CW 解进 DMX 密钥组，key_addr=组*2+奇偶，
+ *         明文不出硬件
+ *   cmd3  write the DMX secure window 0xF9C03E00..0xF9C03E1F.
+ *         CW_SECURE_FLAG(+0x10) is a per-group bitmap, not a global switch:
+ *         bit N means group N takes ciphertext. Until every group is set
+ *         only group 0 works, which is why one CW decrypted and four did not.
+ *   cmd3  写 DMX 安全窗口 0xF9C03E00..0xF9C03E1F。CW_SECURE_FLAG(+0x10)
+ *         是"每组一位"的位图而不是总开关：第 N 位=第 N 组吃密文。
+ *         只置 1 位时只有组 0 有效 —— 这就是"一路能解、四路不行"的根因
+ *   cmd4  bind an ES PID to a key group and normalise the channel.
+ *         CHAN_CW_TAB must be 0 - the power-on default is group table 1 for
+ *         ch4..ch15 and CSA2 only ever reads table 0 - and PID_CTRL needs
+ *         CW_INDEX plus DESCRAMBLE. From user space this either races the
+ *         driver or never clears the table at all.
+ *   cmd4  把某个 ES PID 绑到指定密钥组，并把通道寄存器归一：
+ *         CHAN_CW_TAB 的 2 位必须清 0（上电默认 ch4..ch15 是表 1，
+ *         而 CSA2 只读表 0），PID_CTRL 要写 CW_INDEX 且置 DESCRAMBLE。
+ *         在用户态做这件事要么和驱动抢，要么根本清不掉表号
+ *   cmd5  read  a DMX/ADVCA register (bounded whitelist)
+ *   cmd5  读一个 DMX/ADVCA 寄存器（白名单限窗）
+ *   cmd6  write a DMX/ADVCA register (bounded whitelist)
+ *   cmd6  写一个 DMX/ADVCA 寄存器（白名单限窗）
+ *   cmd5/cmd6 exist so no separate register-poking kernel module is needed.
+ *   cmd5/cmd6 的存在是为了不再需要额外那个"戳寄存器"的内核模块（regdump）。
+ */
+#define SIP_ADVCA	0xc200a001U
+#define ADVCA_CFG	0xf8a90000UL
+#define ADVCA_STATE	0xf8a90038UL
+#define ADVCA_MISC_CTRL	0xf8a900c0UL
+#define ADVCA_DIN0	0xf8a901a0UL
+#define ADVCA_KL_SEC_EN	0xf8a90200UL
+#define ADVCA_SEC_WIN	0xf9c03e00UL
+#define ADVCA_CHIP_ID	0xf8ab0084UL
+#define DMX_CHANS	96
+#define DMX_PID_CTRL	0x3000
+#define DMX_PID_VALUE	0x3400
+#define DMX_CW_TAB	0x3be0
+#define DMX_ENTROPY	0x3ba8
+
+/* Bounded poll of the ladder busy bit; EL3 must never spin forever.
+ * 有界轮询密钥梯忙位，EL3 里绝不允许死等。 */
+static int advca_idle(u32 ms)
+{
+	for (u32 n = 0; n < ms; n++) {
+		if (!(rd(ADVCA_STATE) & (1U << 31)))
+			return 0;
+		delay_us(1000);
+	}
+	return -ETIMEDOUT;
+}
+static u32 advca_xfer(u32 ctrl, const u32 *w)
+{
+	if (advca_idle(20)) return rd(ADVCA_STATE);
+	for (u32 n = 0; n < 4; n++)
+		wr(ADVCA_DIN0 + n * 4, w[n]);
+	wr(ADVCA_MISC_CTRL, ctrl);
+	advca_idle(50);
+	return rd(ADVCA_STATE);
+}
+/* CHAN_CW_TAB keeps 2 bits per channel; CSA2 always uses table 0.
+ * CHAN_CW_TAB 每通道 2 位表号；CSA2 只用表 0。 */
+static void dmx_clear_cw_tab(u32 ch)
+{
+	u64 a = DMX + DMX_CW_TAB + (ch / 16) * 4;
+	u32 shift = (ch % 16) * 2;
+	wr(a, rd(a) & ~(3U << shift));
+}
+static u32 dmx_find_channel(u32 pid)
+{
+	for (u32 ch = 0; ch < DMX_CHANS; ch++)
+		if ((rd(DMX + DMX_PID_VALUE + ch * 4) & 0x1fff) == pid)
+			return ch;
+	return DMX_CHANS;
+}
+/* group < 0 unbinds; returns the group the hardware actually ends up using.
+ * 组号 < 0 表示解绑；返回硬件实际生效的组号。 */
+static int dmx_bind(u32 pid, int group)
+{
+	u32 ch = dmx_find_channel(pid & 0x1fff);
+	u64 a;
+	u32 c;
+
+	if (ch == DMX_CHANS || group > 31) return -EINVAL;
+	dmx_clear_cw_tab(ch);
+	a = DMX + DMX_PID_CTRL + ch * 4;
+	c = rd(a) & ~((0x1fU << 2) | (1U << 7));
+	if (group >= 0) {
+		c |= ((u32)group << 2) | (1U << 7);
+		wr(DMX + DMX_ENTROPY, rd(DMX + DMX_ENTROPY) | (1U << group));
+	}
+	wr(a, c);
+	return group >= 0 ? (int)((rd(a) >> 2) & 0x1f) : -1;
+}
+static int reg_window(u32 a)
+{
+	/* DMX (16 KiB) and the ADVCA 4 KiB page; nothing else is reachable.
+	 * 只开放 DMX（16 KiB）和 ADVCA 那 4 KiB 页，其他地址一律不可达。 */
+	return (a >= DMX && a < DMX + 0x4000) ||
+	       (a >= 0xf8a90000U && a < 0xf8a91000U);
+}
+static void advca_smc(struct pm_frame *f)
+{
+	static const u32 k0[4] = { 0x00000001, 0, 0, 0 };
+	u64 a[8];
+	u32 st;
+
+	for (u32 n = 0; n < 8; n++) a[n] = f->x[n];
+	__asm__ volatile("msr daifset, #0xf\n\tisb" ::: "memory");
+	lock();
+	switch ((u32)a[1]) {
+	case 0: /* identity and ladder state only, never key material
+		 * 只报身份和密钥梯状态，不返回任何密钥 */
+		f->x[0] = 0;
+		f->x[1] = rd(ADVCA_STATE);
+		f->x[2] = rd(ADVCA_CFG);
+		f->x[3] = rd(ADVCA_CHIP_ID);
+		break;
+	case 1: { /* session key in x3..x6; x7 bit31 selects an extended alg
+		 * x3..x6 是 16 字节会话密钥；x7 的 bit31 表示走扩展算法选择 */
+		u32 sk[4] = { (u32)a[3], (u32)a[4], (u32)a[5], (u32)a[6] };
+		u32 ex = (u32)a[7], alg = 0;
+
+		if (!(rd(ADVCA_CFG) & 1)) { f->x[0] = (u64)-2; break; }
+		if (ex & 0x80000000U)
+			alg = (((ex >> 2) & 1) << 2) | (((ex >> 7) & 1) << 7);
+		/* Every demux group must accept ciphertext before a CW is written
+		 * anywhere other than group 0. Written once per boot; later writes
+		 * to this window are refused by the hardware.
+		 * 写 CW 之前必须让所有密钥组都吃密文（否则只有组 0 有效）。
+		 * 每次开机只写一次，之后该窗口会被硬件锁住。 */
+		if (rd(ADVCA_SEC_WIN + 0x10) != 0xffffffffU)
+			wr(ADVCA_SEC_WIN + 0x10, 0xffffffffU);
+		wr(ADVCA_KL_SEC_EN, 0x7fff);
+		advca_xfer(alg, k0);
+		st = advca_xfer(alg | 1, sk);
+		f->x[0] = st;
+		break;
+	}
+	case 2: { /* x2=key_addr(slot*2+parity), x3..x6=16 bytes of cipher CW
+		 * x2=key_addr(组*2+奇偶)，x3..x6=16 字节密文 CW */
+		u32 cw[4] = { (u32)a[3], (u32)a[4], (u32)a[5], (u32)a[6] };
+		u32 key_addr = (u32)a[2] & 0xff;
+		u32 ex = (u32)a[7];
+		u32 ctrl;
+
+		if (ex & 0x80000000U)
+			ctrl = (ex & 3) |
+			       (((ex >> 2) & 1) << 2) |	/* tdes_aes_sel 算法选择 */
+			       (((ex >> 3) & 1) << 3) |	/* target_sel 目标选择 */
+			       (((ex >> 7) & 1) << 7) |	/* sm4 */
+			       (key_addr << 8) |
+			       (((ex >> 8) & 0xff) << 16);	/* dsc_mode 解扰模式 */
+		else
+			ctrl = 2 | (key_addr << 8);
+		f->x[0] = advca_xfer(ctrl, cw);
+		break;
+	}
+	case 3: { /* secure window: x2=addr, x3=value, x0=old value
+		 * 安全窗口：x2=地址，x3=新值，返回 x0=旧值、x1=是否命中白名单 */
+		u32 addr = (u32)a[2];
+
+		if (addr >= ADVCA_SEC_WIN && addr < ADVCA_SEC_WIN + 0x20) {
+			f->x[0] = rd((u64)addr);
+			wr((u64)addr, (u32)a[3]);
+			f->x[1] = 1;
+		} else {
+			f->x[0] = 0;
+			f->x[1] = 0;
+		}
+		break;
+	}
+	case 4: /* x2=pid, x3=group (0xffffffff unbinds) -> x0=group in use
+		 * x2=ES PID，x3=密钥组（0xffffffff=解绑），返回实际生效组号 */
+		f->x[0] = (u64)(long)dmx_bind((u32)a[2],
+				(a[3] == 0xffffffffUL) ? -1 : (int)(u32)a[3]);
+		break;
+	case 5: /* x2=addr -> x0=value, or -1 outside the whitelist
+		 * x2=地址 -> 返回该寄存器值；不在白名单返回 -1 */
+		f->x[0] = reg_window((u32)a[2]) ? (u64)rd((u64)(u32)a[2]) : (u64)-1;
+		break;
+	case 6: /* x2=addr, x3=value -> x0=old value, or -1 outside
+		 * x2=地址，x3=新值 -> 返回旧值；不在白名单返回 -1 */
+		if (!reg_window((u32)a[2])) { f->x[0] = (u64)-1; break; }
+		f->x[0] = (u64)rd((u64)(u32)a[2]);
+		wr((u64)(u32)a[2], (u32)a[3]);
+		break;
+	default:
+		f->x[0] = (u64)-1;
+	}
+	unlock();
+}
 void pm_dispatch(struct pm_frame *f)
 {
-	u64 a[6];
-	for (u32 n = 0; n < 6; n++) a[n] = f->x[n];
+	u64 a[8];
+	for (u32 n = 0; n < 8; n++) a[n] = f->x[n];
 	f->x[0] = -1UL;
 	u32 fid = a[0], c = cpu();
 	if (a[0] != fid) return;
@@ -495,6 +705,9 @@ void pm_dispatch(struct pm_frame *f)
 		lock(); state[c] = STOPPING; unlock();
 		pm_secondary();
 	}
+	/* ADVCA uses its own fid so the SIP namespace stays intact.
+	 * ADVCA 用自己的 fid，不改动 SIP 命名空间。 */
+	if (fid == SIP_ADVCA) { advca_smc(f); return; }
 	if (fid != SIP) return;
 	for (u32 n = 0; n < 18; n++) f->x[n] = 0;
 	if (a[1] == 0) { f->x[0] = 0x4356504d; f->x[1] = 2; f->x[2] = 7; return; }
