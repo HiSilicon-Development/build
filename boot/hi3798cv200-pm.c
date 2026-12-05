@@ -9,7 +9,6 @@
 #define START (MCU + 0xf000)
 #define GICD 0xf1001000UL
 #define GICC 0xf1002000UL
-#define DMX 0xf9c00000UL
 #define SIP 0xc2003798U
 #define OFF 1U
 #define ON 0U
@@ -22,6 +21,7 @@
 #define ENODATA 61
 #define EOPNOTSUPP 95
 #define ETIMEDOUT 110
+#define EAGAIN 11
 
 static inline u32 rd(u64 a) { return *(volatile u32 *)a; }
 static inline void barrier(void) { __asm__ volatile("dsb sy" ::: "memory"); }
@@ -473,35 +473,32 @@ static int feature(u32 fid)
  *
  *   cmd0  status: CA_STATE, CA_CONFIG, OTP_PV1                        (read)
  *   cmd0  状态：CA_STATE / CA_CONFIG / OTP_PV1（只读，不含任何密钥）
- *   cmd1  load a 16-byte session key into the ladder
- *   cmd1  装载 16 字节会话密钥：KL_SEC_EN + 两次 MISC 传输；
- *         MISC_CTRL=0 表示 TDES、密钥梯第 3 级
+ *   cmd1  load a 16-byte session key into the ladder, then arm every key
+ *         group for ciphertext and report the CW_SECURE_FLAG read-back.
+ *   cmd1  装载 16 字节会话密钥（KL_SEC_EN + 两次 MISC 传输，MISC_CTRL=0
+ *         表示 TDES、密钥梯第 3 级），随后把全部密钥组置为"吃密文"，
+ *         并在 x1 返回 CW_SECURE_FLAG 的读回值。
  *   cmd2  decrypt the card's 16-byte cipher CW into demux key group
  *         key_addr = slot*2 + parity; the plaintext never leaves the block.
  *   cmd2  把卡给的 16 字节密文 CW 解进 DMX 密钥组，key_addr=组*2+奇偶，
  *         明文不出硬件
- *   cmd3  write the DMX secure window 0xF9C03E00..0xF9C03E1F.
- *         CW_SECURE_FLAG(+0x10) is a per-group bitmap, not a global switch:
- *         bit N means group N takes ciphertext. Until every group is set
- *         only group 0 works, which is why one CW decrypted and four did not.
- *   cmd3  写 DMX 安全窗口 0xF9C03E00..0xF9C03E1F。CW_SECURE_FLAG(+0x10)
- *         是"每组一位"的位图而不是总开关：第 N 位=第 N 组吃密文。
- *         只置 1 位时只有组 0 有效 —— 这就是"一路能解、四路不行"的根因
- *   cmd4  bind an ES PID to a key group and normalise the channel.
- *         CHAN_CW_TAB must be 0 - the power-on default is group table 1 for
- *         ch4..ch15 and CSA2 only ever reads table 0 - and PID_CTRL needs
- *         CW_INDEX plus DESCRAMBLE. From user space this either races the
- *         driver or never clears the table at all.
- *   cmd4  把某个 ES PID 绑到指定密钥组，并把通道寄存器归一：
- *         CHAN_CW_TAB 的 2 位必须清 0（上电默认 ch4..ch15 是表 1，
- *         而 CSA2 只读表 0），PID_CTRL 要写 CW_INDEX 且置 DESCRAMBLE。
- *         在用户态做这件事要么和驱动抢，要么根本清不掉表号
- *   cmd5  read  a DMX/ADVCA register (bounded whitelist)
- *   cmd5  读一个 DMX/ADVCA 寄存器（白名单限窗）
- *   cmd6  write a DMX/ADVCA register (bounded whitelist)
- *   cmd6  写一个 DMX/ADVCA 寄存器（白名单限窗）
- *   cmd5/cmd6 exist so no separate register-poking kernel module is needed.
- *   cmd5/cmd6 的存在是为了不再需要额外那个"戳寄存器"的内核模块（regdump）。
+ *   cmd3  clear one key group through the secure CW registers.
+ *         Only the secure CPU may touch 0xF9C03E00/0x3E04, so the kernel
+ *         cannot do this at all: its writes to 0x3B80 land in the plain key
+ *         RAM that a ciphertext group never reads.
+ *   cmd3  清空一个密钥组（走安全态 CW 寄存器 0xF9C03E00/0x3E04）。
+ *         非安全态写 0x3B80 只落在明文密钥 RAM，吃密文的组根本不读它，
+ *         所以这件事内核做不了。
+ *
+ * 不再提供"按地址写任意 ADVCA/DMX 寄存器"的命令：它把整个 0xF8A90000 页
+ * 开放给非安全态，等于让 root 绕过驱动的锁去改 KL_SEC_EN、DIN 窗口和安全
+ * CW 寄存器。绑定 PID/清 CHAN_CW_TAB 这类事由驱动在自己锁内完成，不需要
+ * EL3 代劳。
+ * There is deliberately no "write an arbitrary ADVCA/DMX register" command:
+ * that used to expose the whole 0xF8A90000 page to non-secure code and let
+ * root re-programme KL_SEC_EN, the DIN window and the secure CW registers
+ * behind the driver's back. PID binding and CHAN_CW_TAB normalisation belong
+ * to the driver, inside its own locks.
  */
 #define SIP_ADVCA	0xc200a001U
 #define ADVCA_CFG	0xf8a90000UL
@@ -509,13 +506,26 @@ static int feature(u32 fid)
 #define ADVCA_MISC_CTRL	0xf8a900c0UL
 #define ADVCA_DIN0	0xf8a901a0UL
 #define ADVCA_KL_SEC_EN	0xf8a90200UL
-#define ADVCA_SEC_WIN	0xf9c03e00UL
 #define ADVCA_CHIP_ID	0xf8ab0084UL
-#define DMX_CHANS	96
-#define DMX_PID_CTRL	0x3000
-#define DMX_PID_VALUE	0x3400
-#define DMX_CW_TAB	0x3be0
-#define DMX_ENTROPY	0x3ba8
+
+/* DMX secure window: only the secure CPU may touch 0xF9C03E00..0xF9C03E1F.
+ * +0x00/+0x04 mirror the plain CW_SET/CW_DATA pair at 0x3B80/0x3B84, +0x10
+ * CW_SECURE_FLAG is a per-group "accepts ciphertext" bitmap, not a switch.
+ * DMX 安全窗口只有安全态能碰：+0x00/+0x04 对应明文侧 0x3B80/0x3B84，
+ * +0x10 是"每组一位"的吃密文位图（只置 1 位时只有组 0 有效）。 */
+#define DMX_SEC_CW_SET		0xf9c03e00UL
+#define DMX_SEC_CW_DATA		0xf9c03e04UL
+#define DMX_CW_SECURE_FLAG	0xf9c03e10UL
+#define DMX_CW_WORD		0x3U
+#define DMX_CW_PARITY		(1U << 8)
+#define DMX_CW_GROUP		(0x1fU << 9)
+#define DMX_CW_TYPE		(0xffU << 16)
+#define DMX_CW_IV		(1U << 24)
+#define DMX_KEY_GROUPS		32
+
+/* cmd3 的第一个参数是组号（小整数），和旧 cmd3 的地址参数不可能混淆；
+ * 再加一个魔数，避免残留的旧调用把某个组误清。 */
+#define ADVCA_CLEAR_MAGIC	0x434c5247U	/* "CLRG" */
 
 /* Bounded poll of the ladder busy bit; EL3 must never spin forever.
  * 有界轮询密钥梯忙位，EL3 里绝不允许死等。 */
@@ -537,46 +547,34 @@ static u32 advca_xfer(u32 ctrl, const u32 *w)
 	advca_idle(50);
 	return rd(ADVCA_STATE);
 }
-/* CHAN_CW_TAB keeps 2 bits per channel; CSA2 always uses table 0.
- * CHAN_CW_TAB 每通道 2 位表号；CSA2 只用表 0。 */
-static void dmx_clear_cw_tab(u32 ch)
+/* 清一个密钥组：往安全态 CW 寄存器写全 0（奇偶 × 2 字）。
+ * Clear one key group by writing zeros through the secure CW registers.
+ * A ciphertext group reads the secure key RAM, which 0x3B80 cannot reach. */
+static int dmx_clear_group(u32 group)
 {
-	u64 a = DMX + DMX_CW_TAB + (ch / 16) * 4;
-	u32 shift = (ch % 16) * 2;
-	wr(a, rd(a) & ~(3U << shift));
-}
-static u32 dmx_find_channel(u32 pid)
-{
-	for (u32 ch = 0; ch < DMX_CHANS; ch++)
-		if ((rd(DMX + DMX_PID_VALUE + ch * 4) & 0x1fff) == pid)
-			return ch;
-	return DMX_CHANS;
-}
-/* group < 0 unbinds; returns the group the hardware actually ends up using.
- * 组号 < 0 表示解绑；返回硬件实际生效的组号。 */
-static int dmx_bind(u32 pid, int group)
-{
-	u32 ch = dmx_find_channel(pid & 0x1fff);
-	u64 a;
-	u32 c;
+	if (group >= DMX_KEY_GROUPS)
+		return -EINVAL;
+	/* 未 arm 时不许写：安全窗口的写是"一次性"的，先写这里会把
+	 * CW_SECURE_FLAG 锁死在 0，之后整台机器只剩组 0 能解。
+	 * Refuse before the flag is armed: the window takes one write per boot,
+	 * so clearing first would lock CW_SECURE_FLAG at 0 for good. */
+	if (rd(DMX_CW_SECURE_FLAG) != 0xffffffffU)
+		return -EAGAIN;
+	for (u32 parity = 0; parity < 2; parity++) {
+		for (u32 word = 0; word < 2; word++) {
+			u32 ctrl = rd(DMX_SEC_CW_SET);
 
-	if (ch == DMX_CHANS || group > 31) return -EINVAL;
-	dmx_clear_cw_tab(ch);
-	a = DMX + DMX_PID_CTRL + ch * 4;
-	c = rd(a) & ~((0x1fU << 2) | (1U << 7));
-	if (group >= 0) {
-		c |= ((u32)group << 2) | (1U << 7);
-		wr(DMX + DMX_ENTROPY, rd(DMX + DMX_ENTROPY) | (1U << group));
+			ctrl &= ~(DMX_CW_WORD | DMX_CW_PARITY | DMX_CW_GROUP |
+				  DMX_CW_TYPE | DMX_CW_IV);
+			ctrl |= word | ((group & 0x1fU) << 9);
+			if (parity)
+				ctrl |= DMX_CW_PARITY;
+			wr(DMX_SEC_CW_SET, ctrl);
+			wr(DMX_SEC_CW_DATA, 0);
+		}
 	}
-	wr(a, c);
-	return group >= 0 ? (int)((rd(a) >> 2) & 0x1f) : -1;
-}
-static int reg_window(u32 a)
-{
-	/* DMX (16 KiB) and the ADVCA 4 KiB page; nothing else is reachable.
-	 * 只开放 DMX（16 KiB）和 ADVCA 那 4 KiB 页，其他地址一律不可达。 */
-	return (a >= DMX && a < DMX + 0x4000) ||
-	       (a >= 0xf8a90000U && a < 0xf8a91000U);
+	rd(DMX_SEC_CW_DATA);
+	return 0;
 }
 static void advca_smc(struct pm_frame *f)
 {
@@ -603,17 +601,28 @@ static void advca_smc(struct pm_frame *f)
 		if (!(rd(ADVCA_CFG) & 1)) { f->x[0] = (u64)-2; break; }
 		if (ex & 0x80000000U)
 			alg = (((ex >> 2) & 1) << 2) | (((ex >> 7) & 1) << 7);
-		/* Every demux group must accept ciphertext before a CW is written
-		 * anywhere other than group 0. Written once per boot; later writes
-		 * to this window are refused by the hardware.
-		 * 写 CW 之前必须让所有密钥组都吃密文（否则只有组 0 有效）。
-		 * 每次开机只写一次，之后该窗口会被硬件锁住。 */
-		if (rd(ADVCA_SEC_WIN + 0x10) != 0xffffffffU)
-			wr(ADVCA_SEC_WIN + 0x10, 0xffffffffU);
 		wr(ADVCA_KL_SEC_EN, 0x7fff);
 		advca_xfer(alg, k0);
 		st = advca_xfer(alg | 1, sk);
 		f->x[0] = st;
+		/* Every demux group must accept ciphertext before a CW is written
+		 * anywhere other than group 0.  This has to happen *after* the two
+		 * MISC transfers: writing the flag while the ladder is still idle
+		 * is dropped silently and leaves only group 0 working, which is
+		 * exactly why the kernel used to do it again from EL1.
+		 * 全部密钥组必须吃密文，否则只有组 0 有效。这一步必须放在两次
+		 * MISC 传输之后 —— 密钥梯还没 arm 时写这个窗口会被静默丢弃，
+		 * 以前内核就是因此在 EL1 又补写了一次。
+		 * The window accepts one write per boot, so verify the read-back,
+		 * retry once, and hand the value to Linux in x1 for logging. */
+		if (!(st & 0xf)) {
+			for (u32 n = 0; n < 2; n++) {
+				if (rd(DMX_CW_SECURE_FLAG) == 0xffffffffU)
+					break;
+				wr(DMX_CW_SECURE_FLAG, 0xffffffffU);
+			}
+			f->x[1] = rd(DMX_CW_SECURE_FLAG);
+		}
 		break;
 	}
 	case 2: { /* x2=key_addr(slot*2+parity), x3..x6=16 bytes of cipher CW
@@ -635,35 +644,17 @@ static void advca_smc(struct pm_frame *f)
 		f->x[0] = advca_xfer(ctrl, cw);
 		break;
 	}
-	case 3: { /* secure window: x2=addr, x3=value, x0=old value
-		 * 安全窗口：x2=地址，x3=新值，返回 x0=旧值、x1=是否命中白名单 */
-		u32 addr = (u32)a[2];
+	case 3: { /* clear one key group: x2=group, x3=magic, x0=status
+		 * 清一个密钥组：x2=组号，x3=魔数，x0=状态 */
+		u32 group = (u32)a[2];
 
-		if (addr >= ADVCA_SEC_WIN && addr < ADVCA_SEC_WIN + 0x20) {
-			f->x[0] = rd((u64)addr);
-			wr((u64)addr, (u32)a[3]);
-			f->x[1] = 1;
-		} else {
-			f->x[0] = 0;
-			f->x[1] = 0;
+		if (group >= DMX_KEY_GROUPS || (u32)a[3] != ADVCA_CLEAR_MAGIC) {
+			f->x[0] = (u64)-1;
+			break;
 		}
+		f->x[0] = (u64)(long)dmx_clear_group(group);
 		break;
 	}
-	case 4: /* x2=pid, x3=group (0xffffffff unbinds) -> x0=group in use
-		 * x2=ES PID，x3=密钥组（0xffffffff=解绑），返回实际生效组号 */
-		f->x[0] = (u64)(long)dmx_bind((u32)a[2],
-				(a[3] == 0xffffffffUL) ? -1 : (int)(u32)a[3]);
-		break;
-	case 5: /* x2=addr -> x0=value, or -1 outside the whitelist
-		 * x2=地址 -> 返回该寄存器值；不在白名单返回 -1 */
-		f->x[0] = reg_window((u32)a[2]) ? (u64)rd((u64)(u32)a[2]) : (u64)-1;
-		break;
-	case 6: /* x2=addr, x3=value -> x0=old value, or -1 outside
-		 * x2=地址，x3=新值 -> 返回旧值；不在白名单返回 -1 */
-		if (!reg_window((u32)a[2])) { f->x[0] = (u64)-1; break; }
-		f->x[0] = (u64)rd((u64)(u32)a[2]);
-		wr((u64)(u32)a[2], (u32)a[3]);
-		break;
 	default:
 		f->x[0] = (u64)-1;
 	}
