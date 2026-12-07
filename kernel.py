@@ -49,27 +49,62 @@ EXPECTED_MODELS = {
 MIB = 1024 * 1024
 CM311_LOAD = 0x02000000
 CM311_BL31 = 0x08020000
+CM311_BL31_WINDOW = 2 * MIB
 CM311_DTB_SLOT = 64 * 1024
 # Normalized 5-partition p4 layout: 2 MiB BL31 + 64 KiB DTB + 8 MiB gzip uImage window.
 CM311_UIMAGE_MAX = 8 * MIB
 MSO9385_LOAD = 0x20280000
 MSO9385_BOOT_MAX = 24 * MIB
 TFA_BL31_WINDOW = 0x40000  # 256 KiB (0x11000000..0x11040000)
-TFA_PLAT_SOURCES = (
-    "plat/hisilicon/dvbip/platform.mk",
-    "plat/hisilicon/dvbip/include/platform_def.h",
-    "plat/hisilicon/dvbip/reset.S",
-    "plat/hisilicon/dvbip/platform.c",
-    "plat/hisilicon/dvbip/apll1200.c",
-    "plat/hisilicon/dvbip/advca.h",
-    "plat/hisilicon/dvbip/advca.c",
-    "plat/hisilicon/dvbip/sip.c",
-    "plat/hisilicon/dvbip/cvpm.h",
-    "plat/hisilicon/dvbip/cvpm.c",
-    "plat/hisilicon/dvbip/cvpm-resume.S",
-    "plat/hisilicon/dvbip/cvpm-wake32.S",
-    "plat/hisilicon/dvbip/prepare-cvpm.py",
-)
+TFA_PLAT_FOR_BOARD = {
+    "1001": "dvbip",
+    "1002": "dvbip",
+    "1004": "dvbip",
+    "1006": "dvbip",
+    "hg680ka": "hi3798mv310",
+    "cm311-5s": "gk6323v100c",
+}
+TFA_PLAT_SOURCES_BY_PLAT = {
+    "dvbip": (
+        "plat/hisilicon/dvbip/platform.mk",
+        "plat/hisilicon/dvbip/include/platform_def.h",
+        "plat/hisilicon/dvbip/reset.S",
+        "plat/hisilicon/dvbip/platform.c",
+        "plat/hisilicon/dvbip/apll1200.c",
+        "plat/hisilicon/dvbip/advca.h",
+        "plat/hisilicon/dvbip/advca.c",
+        "plat/hisilicon/dvbip/sip.c",
+        "plat/hisilicon/dvbip/cvpm.h",
+        "plat/hisilicon/dvbip/cvpm.c",
+        "plat/hisilicon/dvbip/cvpm-resume.S",
+        "plat/hisilicon/dvbip/cvpm-wake32.S",
+        "plat/hisilicon/dvbip/prepare-cvpm.py",
+    ),
+    "hi3798mv310": (
+        "plat/hisilicon/hi3798mv310/platform.mk",
+        "plat/hisilicon/hi3798mv310/include/platform_def.h",
+        "plat/hisilicon/hi3798mv310/include/plat_macros.S",
+        "plat/hisilicon/hi3798mv310/mv310_private.h",
+        "plat/hisilicon/hi3798mv310/reset.S",
+        "plat/hisilicon/hi3798mv310/platform.c",
+        "plat/hisilicon/hi3798mv310/psci.c",
+    ),
+    "gk6323v100c": (
+        "plat/hisilicon/gk6323v100c/platform.mk",
+        "plat/hisilicon/gk6323v100c/include/platform_def.h",
+        "plat/hisilicon/gk6323v100c/include/plat_macros.S",
+        "plat/hisilicon/gk6323v100c/gk6323_private.h",
+        "plat/hisilicon/gk6323v100c/reset.S",
+        "plat/hisilicon/gk6323v100c/gic.c",
+        "plat/hisilicon/gk6323v100c/platform.c",
+        "plat/hisilicon/gk6323v100c/psci.c",
+    ),
+}
+TFA_PLAT_SOURCES = TFA_PLAT_SOURCES_BY_PLAT["dvbip"]
+
+
+def tfa_plat_sources(board: str) -> tuple[str, ...]:
+    return TFA_PLAT_SOURCES_BY_PLAT[TFA_PLAT_FOR_BOARD[board]]
 CV200_C51_BYTES = 21468
 CV200_C51_SHA256 = "1ae4b66809f09bce59469c71bcba649856c66f9bcd24366cf0f5b741697959e0"
 CV200_C51_DEFAULT = "scripts/boot/hi3798cv200-pm-c51.bin"
@@ -294,58 +329,89 @@ def cvpm_suspend_enabled(dtb: Path) -> bool:
     return "hisilicon,suspend-disabled" not in properties
 
 
-def dtb_smp_firmware_size(dtb: Path) -> int:
+def dtb_reserved_size(dtb: Path, node: str, expected_addr: int) -> int:
     cells = [int(word, 0) for word in run(
-        ["fdtget", "-t", "u", dtb, "/reserved-memory/smp-firmware@11000000", "reg"],
+        ["fdtget", "-t", "u", dtb, node, "reg"],
         capture=True).split()]
-    require(len(cells) == 4 and ((cells[0] << 32) | cells[1]) == 0x11000000,
-            "DTB smp-firmware@11000000 reservation address mismatch")
+    require(len(cells) == 4 and ((cells[0] << 32) | cells[1]) == expected_addr,
+            f"DTB {node} reservation address mismatch")
     return (cells[2] << 32) | cells[3]
 
 
-def locate_tfa_dir(workspace: Path, explicit: Path | None) -> Path | None:
+def dtb_smp_firmware_size(dtb: Path, board: str = "1001") -> int:
+    node = ("/reserved-memory/handoff@11000000" if board == "hg680ka"
+            else "/reserved-memory/smp-firmware@11000000")
+    return dtb_reserved_size(dtb, node, 0x11000000)
+
+
+def patch_mv310_tfa_dtb(dtb: Path) -> None:
+    """Switch generated HG680-KA DTB copy from spin-table to PSCI 1.1 + 256 KiB BL31."""
+    run(["fdtput", "-t", "u", dtb, "/reserved-memory/handoff@11000000", "reg",
+         "0", str(0x11000000), "0", str(TFA_BL31_WINDOW)])
+    for cpu in range(4):
+        node = f"/cpus/cpu@{cpu}"
+        run(["fdtput", "-t", "s", dtb, node, "enable-method", "psci"])
+        subprocess.run(["fdtput", "-d", str(dtb), node, "cpu-release-addr"],
+                       env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    run(["fdtput", "-p", "-c", dtb, "/psci"])
+    run(["fdtput", "-t", "s", dtb, "/psci", "compatible", "arm,psci-1.0"])
+    run(["fdtput", "-t", "s", dtb, "/psci", "method", "smc"])
+
+
+def locate_tfa_dir(workspace: Path, explicit: Path | None,
+                   plats: tuple[str, ...] = ("dvbip",)) -> Path | None:
+    def has_all(root: Path) -> bool:
+        return all((root / f"plat/hisilicon/{plat}/platform.mk").is_file() for plat in plats)
+
     if explicit is not None:
         resolved = explicit.expanduser().resolve()
-        require((resolved / "plat/hisilicon/dvbip/platform.mk").is_file(),
-                f"TF-A directory lacks plat/hisilicon/dvbip: {resolved}")
+        missing = [p for p in plats if not (resolved / f"plat/hisilicon/{p}/platform.mk").is_file()]
+        require(not missing, f"TF-A directory lacks plat/hisilicon/{','.join(missing)}: {resolved}")
         return resolved
     for candidate in (workspace / "tf-a",
                       workspace / "trusted-firmware-a",
                       workspace.parent / "trusted-firmware-a"):
-        if (candidate / "plat/hisilicon/dvbip/platform.mk").is_file():
+        if has_all(candidate):
             return candidate
     return None
 
 
 def build_tfa_bl31(tfa_dir: Path, directory: Path, board: str, jobs: int,
                    c51: bytes | None, deep_pm: bool) -> Path:
+    plat = TFA_PLAT_FOR_BOARD[board]
     tfa_build = output_directory(directory / "tfa-build", directory)
     make_args: list[object] = [
         "make", "--no-print-directory", "-C", tfa_dir,
         f"BUILD_BASE={tfa_build}",
         "CROSS_COMPILE=aarch64-linux-gnu-",
-        "PLAT=dvbip",
-        f"DVBIP_CVPM={1 if deep_pm else 0}",
-        f"DVBIP_PRE_SMP_APLL_1200={1 if board == '1002' else 0}",
-        "DEBUG=0", "LOG_LEVEL=20", f"-j{jobs}", "bl31",
+        f"PLAT={plat}",
+        "DEBUG=0", "LOG_LEVEL=20", f"-j{jobs}",
     ]
-    if deep_pm:
-        require(c51 is not None, "TF-A CVPM build requires validated C51 firmware")
-        cvpm_in = directory / "cvpm-input"
-        inside(cvpm_in, directory)
-        if cvpm_in.exists():
-            shutil.rmtree(cvpm_in)
-        c51_raw = output_file(directory / "c51.bin", directory)
-        c51_raw.write_bytes(c51)
-        run([sys.executable, tfa_dir / "plat/hisilicon/dvbip/prepare-cvpm.py",
-             "--c51-firmware", c51_raw, "--output", cvpm_in])
-        make_args.append(f"DVBIP_CVPM_INPUT={cvpm_in}")
+    if plat == "dvbip":
+        make_args.extend((
+            f"DVBIP_CVPM={1 if deep_pm else 0}",
+            f"DVBIP_PRE_SMP_APLL_1200={1 if board == '1002' else 0}",
+        ))
+        if deep_pm:
+            require(c51 is not None, "TF-A CVPM build requires validated C51 firmware")
+            cvpm_in = directory / "cvpm-input"
+            inside(cvpm_in, directory)
+            if cvpm_in.exists():
+                shutil.rmtree(cvpm_in)
+            c51_raw = output_file(directory / "c51.bin", directory)
+            c51_raw.write_bytes(c51)
+            run([sys.executable, tfa_dir / "plat/hisilicon/dvbip/prepare-cvpm.py",
+                 "--c51-firmware", c51_raw, "--output", cvpm_in])
+            make_args.append(f"DVBIP_CVPM_INPUT={cvpm_in}")
+    make_args.append("bl31")
     run(make_args)
-    bl31_bin = tfa_build / "dvbip/release/bl31.bin"
+    bl31_bin = tfa_build / plat / "release/bl31.bin"
     require(bl31_bin.is_file(), f"TF-A did not produce {bl31_bin}")
-    require(0 < bl31_bin.stat().st_size <= TFA_BL31_WINDOW,
-            "TF-A bl31.bin exceeds reserved 256 KiB window")
-    entry_bin = output_file(directory / "arm64-entry.bin", directory)
+    window = CM311_BL31_WINDOW if plat == "gk6323v100c" else TFA_BL31_WINDOW
+    require(0 < bl31_bin.stat().st_size <= window,
+            f"TF-A bl31.bin ({plat}) exceeds reserved {window // 1024} KiB window")
+    out_name = "bl31.bin" if plat == "gk6323v100c" else "arm64-entry.bin"
+    entry_bin = output_file(directory / out_name, directory)
     shutil.copyfile(bl31_bin, entry_bin)
     return entry_bin
 
@@ -414,12 +480,12 @@ def build_bundle(image: Path, dtb: Path, board: str, directory: Path, boot: Path
         require(board in CV200_BOARDS,
                 "CVPM firmware requires a DVBIP Hi3798CV200 board")
         flags.append("-DHISTB_CV200_DEEP_PM=1")
-    use_tfa = board in CV200_BOARDS and el3 == "tfa"
+    use_tfa = el3 == "tfa" and board in (*CV200_BOARDS, "hg680ka")
     if use_tfa:
         require(tfa_dir is not None,
                 "TF-A BL31 build requires workspace/tf-a (or pass --tfa-dir or --el3 legacy)")
-        require(dtb_smp_firmware_size(dtb) >= TFA_BL31_WINDOW,
-                f"DTB smp-firmware@11000000 must reserve at least {TFA_BL31_WINDOW:#x} bytes for TF-A BL31")
+        require(dtb_smp_firmware_size(dtb, board) >= TFA_BL31_WINDOW,
+                f"DTB @11000000 reservation must be at least {TFA_BL31_WINDOW:#x} bytes for TF-A BL31")
         flags.append("-DHISTB_TFA_BL31=1")
     # Deliberately no RAM diagnostic, extended snapshot, or initramfs options.
     entry_object = directory / "arm64-entry.o"
@@ -605,7 +671,8 @@ def clean_1004_outputs(directory: Path, selected: list[str]) -> None:
 def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
                 c51_firmware: bytes | None, variant_1004: str = "all", *,
                 c51_bundled: bool = False, el3: str = "tfa",
-                tfa_dir: Path | None = None) -> None:
+                tfa_dir: Path | None = None,
+                mv310_tfa: bool = False, cm311_5s_tfa: bool = False) -> None:
     directory = output_directory(workspace / "out/kernel" / board, workspace / "out")
     out = output_directory(directory / "build", directory)
     cm311 = board == "cm311-5s"
@@ -698,6 +765,8 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
         # Change only the generated DTB, never the source DTS or any rootfs.
         if ec:
             run(["fdtput", "-t", "s", dtb, "/chosen", "bootargs", HG680KA_BOOTARGS])
+            if mv310_tfa:
+                patch_mv310_tfa_dtb(dtb)
         elif cm311:
             run(["fdtput", "-t", "s", dtb, "/chosen", "bootargs", CM311_5S_BOOTARGS])
         soc = validate_dtb(dtb, board, variant or None)
@@ -717,7 +786,19 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
     names = ["Image", "kernel.config", "Module.symvers", "modules.tar.gz", "metadata.json"]
     variant_metadata = {}
     all_flags = set()
-    use_tfa = board in CV200_BOARDS and el3 == "tfa"
+    use_tfa = ((board in CV200_BOARDS and el3 == "tfa") or
+               (ec and mv310_tfa) or
+               (cm311 and cm311_5s_tfa))
+    board_el3 = "tfa" if use_tfa else "legacy"
+    cm311_bl31_path: Path | None = None
+    if cm311 and use_tfa:
+        require(tfa_dir is not None,
+                "CM311-5S TF-A BL31 build requires workspace/tf-a (or pass --tfa-dir)")
+        tfa_work = output_directory(directory / "handoff", directory)
+        built_bl31 = build_tfa_bl31(tfa_dir, tfa_work, board, jobs, None, False)
+        cm311_bl31_path = output_file(directory / "bl31.bin", directory)
+        shutil.copyfile(built_bl31, cm311_bl31_path)
+        names.append("bl31.bin")
     for variant, dtb in dtbs.items():
         destination = output_directory(directory / "variants" / variant, directory) if variant else directory
         names.extend((destination / name).relative_to(directory).as_posix()
@@ -733,7 +814,7 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
         else:
             handoff = output_directory(destination / "handoff", destination)
             bundle, flags = build_bundle(image, dtb, board, handoff, boot, c51,
-                                         el3=el3, tfa_dir=tfa_dir, jobs=jobs)
+                                         el3=board_el3, tfa_dir=tfa_dir, jobs=jobs)
             all_flags.update(flags)
             payload = bundle.read_bytes()
             shutil.copyfile(bundle, output_file(destination / "bundle.bin", destination))
@@ -798,7 +879,7 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
     inputs.extend(Path(__file__).with_name(name) for name in ("updates.py", update_tpl))
     source_hashes = {path.relative_to(workspace).as_posix(): sha256(path) for path in inputs}
     if use_tfa and tfa_dir is not None:
-        for rel in TFA_PLAT_SOURCES:
+        for rel in tfa_plat_sources(board):
             tfa_file = tfa_dir / rel
             require(tfa_file.is_file(), f"missing TF-A platform input: {tfa_file}")
             source_hashes["tf-a/" + rel] = sha256(tfa_file)
@@ -829,8 +910,17 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
     }
     if board in CV200_BOARDS:
         metadata["el3_runtime"] = "tf-a-bl31" if use_tfa else "legacy-cvpm"
+    elif ec:
+        metadata["el3_runtime"] = "tf-a-bl31" if use_tfa else "legacy-spin-table"
+    elif cm311 and use_tfa:
+        metadata["el3_runtime"] = "tf-a-bl31"
     if cm311:
-        metadata.update(details, image="Image", modules="modules.tar.gz", boot_firmware="existing per-unit BL31")
+        boot_fw = ("TF-A BL31 (plat/hisilicon/gk6323v100c)" if cm311_bl31_path is not None
+                   else "existing per-unit BL31")
+        metadata.update(details, image="Image", modules="modules.tar.gz", boot_firmware=boot_fw)
+        if cm311_bl31_path is not None:
+            metadata.update(bl31="bl31.bin", bl31_size=cm311_bl31_path.stat().st_size,
+                            bl31_sha256=sha256(cm311_bl31_path))
     elif mso9385:
         metadata.update(details, image="Image", modules="modules.tar.gz",
                         uimage_dtb="uImage-emmc-dtb", boot_firmware="factory MBoot")
@@ -887,16 +977,21 @@ def main() -> int:
                         help=f"matching C51 raw binary or BSP word array (default: {CV200_C51_DEFAULT})")
     parser.add_argument("--el3", choices=("tfa", "legacy"), default="tfa",
                         help="EL3 runtime for DVB-IP100x CV200 boards (default: tfa)")
+    parser.add_argument("--mv310-tfa", action="store_true",
+                        help="use TF-A BL31 (plat/hisilicon/hi3798mv310) with PSCI DTB overlay for hg680ka")
+    parser.add_argument("--cm311-5s-tfa", action="store_true",
+                        help="also build TF-A BL31 (plat/hisilicon/gk6323v100c) as bl31.bin for cm311-5s")
     parser.add_argument("--tfa-dir", type=Path,
-                        help="path to Trusted Firmware-A source with plat/hisilicon/dvbip")
+                        help="path to Trusted Firmware-A source with plat/hisilicon/<plat>")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     if args.target in ("kernel", "all") and args.boards is None:
         parser.error("kernel builds require explicit --boards")
-    if args.target == "ffmpeg" and any(value is not None for value in
-                                      (args.boards, args.variant_1004, args.c51_firmware, args.tfa_dir)):
-        parser.error("--boards, --1004-variant, --c51-firmware and --tfa-dir apply to kernel builds")
+    if args.target == "ffmpeg" and (any(value is not None for value in
+                                        (args.boards, args.variant_1004, args.c51_firmware, args.tfa_dir))
+                                    or args.mv310_tfa or args.cm311_5s_tfa):
+        parser.error("--boards, --1004-variant, --c51-firmware, --mv310-tfa, --cm311-5s-tfa and --tfa-dir apply to kernel builds")
     try:
         boards, resolved_1004 = resolve_board_selection(args.boards, args.variant_1004)
     except ValueError as err:
@@ -904,7 +999,14 @@ def main() -> int:
     if args.target != "ffmpeg" and not boards:
         parser.error("--boards must be all or a unique comma-separated subset of " + ",".join(BOARD_CHOICES))
     needs_c51 = any(board in CV200_BOARDS for board in boards)
-    needs_tfa = args.el3 == "tfa" and any(board in CV200_BOARDS for board in boards)
+    tfa_plats: list[str] = []
+    if args.el3 == "tfa" and any(board in CV200_BOARDS for board in boards):
+        tfa_plats.append("dvbip")
+    if args.mv310_tfa and "hg680ka" in boards:
+        tfa_plats.append("hi3798mv310")
+    if args.cm311_5s_tfa and "cm311-5s" in boards:
+        tfa_plats.append("gk6323v100c")
+    needs_tfa = bool(tfa_plats)
     try:
         require(sys.version_info >= (3, 11), "Install Python 3.11 or newer")
         require(platform.system() == "Linux", "Use a Linux build host")
@@ -913,7 +1015,7 @@ def main() -> int:
                 "Linux Kbuild requires a workspace path without whitespace")
         c51_path = args.c51_firmware or workspace / CV200_C51_DEFAULT
         firmware = read_c51_firmware(c51_path.expanduser()) if needs_c51 else None
-        tfa_dir = locate_tfa_dir(workspace, args.tfa_dir) if needs_tfa else None
+        tfa_dir = locate_tfa_dir(workspace, args.tfa_dir, tuple(tfa_plats)) if needs_tfa else None
         if needs_tfa:
             require(tfa_dir is not None,
                     "Missing TF-A source (expected workspace/tf-a); run repo sync, pass --tfa-dir, or use --el3 legacy")
@@ -936,7 +1038,8 @@ def main() -> int:
                     f"missing command {name}; run scripts/install-deps.sh")
         for board in boards:
             build_board(workspace, kernel, board, args.jobs, firmware, resolved_1004,
-                        c51_bundled=args.c51_firmware is None, el3=args.el3, tfa_dir=tfa_dir)
+                        c51_bundled=args.c51_firmware is None, el3=args.el3, tfa_dir=tfa_dir,
+                        mv310_tfa=args.mv310_tfa, cm311_5s_tfa=args.cm311_5s_tfa)
         if args.target in ("ffmpeg", "all"):
             subprocess.run([sys.executable, str(workspace / "scripts/ffmpeg.py"),
                             "--workspace", str(workspace), "--jobs", str(args.jobs)],
