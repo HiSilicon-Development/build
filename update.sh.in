@@ -14,14 +14,17 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 REBOOT=0
 FORCE=0
 CHECK=0
+CLEANUP_OBSOLETE=0
 PARTITION=
 fail() { printf '错误: %s\n' "$*" >&2; exit 1; }
 usage() {
     echo "用法: $0 [--check] [--reboot] [--force] [--kernel-partition DEV]"
+    echo "      $0 --cleanup-obsolete [--check] [--force]"
     echo '覆盖安装本板内核和模块，以及包内明确列出的固件；保留旧模块及包外文件，默认不重启。'
     echo '--check 只读预检：不安装、不生成依赖、不写块设备、不重启。'
     echo '--force 仅跳过板型检查；不能跳过 RF、分区布局或载荷校验。'
     echo '--kernel-partition DEV 仅接受本板目标分区的同一块设备（允许别名）。'
+    echo '--cleanup-obsolete 仅在已重启进入目标内核后执行：清理 manifest 中声明已内置进内核的废弃固件，不重写内核与模块。'
 }
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -29,10 +32,14 @@ while [ "$#" -gt 0 ]; do
         --reboot) REBOOT=1; shift ;;
         --force) FORCE=1; shift ;;
         --check) CHECK=1; shift ;;
+        --cleanup-obsolete) CLEANUP_OBSOLETE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; fail "未知参数: $1" ;;
     esac
 done
+if [ "$CLEANUP_OBSOLETE" -eq 1 ] && [ "$REBOOT" -eq 1 ]; then
+    fail '--cleanup-obsolete 不能与 --reboot 同时使用。'
+fi
 [ "$(id -u)" -eq 0 ] || fail '请在 root shell 中运行，或使用 sudo。'
 for command in python3 depmod modinfo blockdev readlink sha256sum dd stat install cp sync find mktemp rm cut; do
     command -v "$command" >/dev/null 2>&1 || fail "缺少命令 $command（需要 Python3、coreutils、util-linux 和 kmod）。"
@@ -147,8 +154,8 @@ def rf_variant():
 try:
     root_arg, board, release, image, size_arg, sha, default, variant_expected, target, force = sys.argv[1:]
     root = Path(root_arg)
-    require(board in ('1001', '1002', '1004', '1006', 'hg680ka'), '无效的包板型。')
-    board_suffix = '-hg680ka-mv310' if board == 'hg680ka' else '-dvbip-' + board
+    require(board in ('1001', '1002', '1004', '1006', 'hg680ka', 'hg680kb'), '无效的包板型。')
+    board_suffix = f'-{board}-mv310' if board in ('hg680ka', 'hg680kb') else '-dvbip-' + board
     release_match = re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+_-]*' + re.escape(board_suffix) +
                                 r'(?:-[A-Za-z0-9][A-Za-z0-9._+-]*)?', release)
     require(release_match is not None and len(release) < 64, '内核 release 与板型不匹配。')
@@ -158,12 +165,14 @@ try:
     require(variant_expected in (('r858', 'mxl214') if board == '1004' else ('none',)), '包的 RF variant 参数无效。')
     if force == '0':
         models = [text(p) for p in ('/sys/firmware/devicetree/base/model', '/proc/device-tree/model') if Path(p).is_file()]
-        if board == 'hg680ka':
+        if board in ('hg680ka', 'hg680kb'):
             compatibles = [Path(p).read_bytes().split(b'\0') for p in
                            ('/sys/firmware/devicetree/base/compatible', '/proc/device-tree/compatible')
                            if Path(p).is_file()]
-            matched = (any(m.startswith('FiberHome HG680-KA') for m in models) or
-                       any(b'fiberhome,hg680-ka' in values and b'hisilicon,hi3798mv310' in values
+            model_prefix = 'FiberHome HG680-KA' if board == 'hg680ka' else 'FiberHome HG680-KB'
+            compat_tag = b'fiberhome,hg680-ka' if board == 'hg680ka' else b'fiberhome,hg680-kb'
+            matched = (any(m.startswith(model_prefix) for m in models) or
+                       any(compat_tag in values and b'hisilicon,hi3798mv310' in values
                            for values in compatibles))
         else:
             cmdline = Path('/proc/cmdline').read_text().split()
@@ -227,6 +236,15 @@ try:
             manifest.get('firmware') == sorted(firmware_files), 'manifest 固件清单不匹配。')
     require(firmware_root.is_dir() if firmware_files else not firmware_root.exists(),
             '固件目录必须包含 manifest 明确列出的文件；无固件包不得包含固件目录。')
+    obsolete_firmware = manifest.get('obsolete_firmware', [])
+    require(isinstance(obsolete_firmware, list) and len(set(obsolete_firmware)) == len(obsolete_firmware),
+            'manifest obsolete_firmware 格式无效。')
+    for rel in obsolete_firmware:
+        require(isinstance(rel, str) and bool(rel) and not rel.startswith('/') and '\\' not in rel
+                and all(part not in ('', '.', '..') for part in rel.split('/'))
+                and not any(ord(char) < 32 or ord(char) == 127 for char in rel),
+                f'manifest obsolete_firmware 路径不安全: {rel!r}')
+        require(rel not in firmware_files, f'manifest obsolete_firmware 与包内固件冲突: {rel}')
     for module in modules:
         with module.open('rb') as stream:
             header = stream.read(20)
@@ -284,6 +302,8 @@ try:
     if firmware_files:
         destinations.append((firmware_root, Path('/lib/firmware')))
         parents.append(Path('/lib/firmware'))
+    elif obsolete_firmware:
+        parents.append(Path('/lib/firmware'))
     for parent in parents:
         require(not parent.is_symlink() and (not parent.exists() or parent.is_dir()),
                 f'安装父目录不安全: {parent}')
@@ -325,6 +345,74 @@ for base in /lib/modules /usr/lib/modules; do
     done
 done
 echo '  不要删除正在运行版本的模块；包外文件不一定是残留，请重启确认后再人工清理。'
+OBSOLETE_FOUND=$(python3 - "$SCRIPT_DIR/manifest.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+manifest = json.loads(Path(sys.argv[1]).read_text())
+fw_root = Path('/lib/firmware')
+found = []
+for rel in manifest.get('obsolete_firmware', []):
+    target = fw_root / rel
+    if target.is_file() and not target.is_symlink():
+        found.append(rel)
+for rel in found:
+    print(rel)
+PY
+)
+if [ -n "$OBSOLETE_FOUND" ]; then
+    echo '  检测到已内置进新内核的旧固件残留（安装阶段不会自动删除）：'
+    printf '%s\n' "$OBSOLETE_FOUND" | while IFS= read -r rel; do
+        printf '    - /lib/firmware/%s\n' "$rel"
+    done
+    if [ "$CLEANUP_OBSOLETE" -eq 0 ]; then
+        printf '  建议：重启进入 %s 后，执行 sudo %s --cleanup-obsolete 安全清理上述旧固件。\n' "$KERNEL_RELEASE" "$0"
+    fi
+fi
+if [ "$CLEANUP_OBSOLETE" -eq 1 ]; then
+    if [ "$RUNNING_RELEASE" != "$KERNEL_RELEASE" ]; then
+        fail "必须先重启进入目标内核 $KERNEL_RELEASE 后才能执行 --cleanup-obsolete（当前运行: $RUNNING_RELEASE）。"
+    fi
+    if [ -z "$OBSOLETE_FOUND" ]; then
+        echo '[4/7] --cleanup-obsolete：未检测到可清理的旧固件残留，无需操作。'
+        exit 0
+    fi
+    if [ "$CHECK" -eq 1 ]; then
+        echo '[4/7] --cleanup-obsolete --check：以上旧固件可安全清理；只读模式未删除任何文件。'
+        exit 0
+    fi
+    echo '[4/7] --cleanup-obsolete：清理 manifest 声明的废弃固件文件'
+    python3 - "$SCRIPT_DIR/manifest.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+manifest = json.loads(Path(sys.argv[1]).read_text())
+fw_root = Path('/lib/firmware')
+removed = 0
+for rel in manifest.get('obsolete_firmware', []):
+    target = fw_root / rel
+    if target.is_symlink():
+        print(f'  跳过符号链接: {target}')
+        continue
+    if target.is_file():
+        target.unlink()
+        print(f'  已删除: {target}')
+        removed += 1
+        parent = target.parent
+        while parent != fw_root and parent.is_dir():
+            try:
+                parent.rmdir()
+                print(f'  已移除空目录: {parent}')
+            except OSError:
+                break
+            parent = parent.parent
+print(f'  清理完成，共删除 {removed} 个旧固件文件；未修改内核分区或模块。')
+PY
+    sync
+    exit 0
+fi
 if [ "$CHECK" -eq 1 ]; then
     echo '[4/7] --check：跳过模块和固件安装'
     echo '[5/7] --check：跳过 depmod'
@@ -362,7 +450,10 @@ sync
 
 echo '[7/7] 内核、模块和固件更新完成'
 printf '  当前仍在运行: %s\n  重启后应运行: %s\n' "$RUNNING_RELEASE" "$KERNEL_RELEASE"
-echo '  已保留旧模块和包外文件；确认新内核正常启动后再清理已确认的残留。'
+echo '  已保留旧模块和包外文件；确认新内核正常启动后，可按需手动删除旧版 /lib/modules/<旧内核版本>。'
+if [ -n "$OBSOLETE_FOUND" ]; then
+    printf '  强提醒：重启进入 %s 后，可执行 sudo %s --cleanup-obsolete 清理已内置进内核的旧固件。\n' "$KERNEL_RELEASE" "$0"
+fi
 echo '  未修改账户或网络配置。'
 if [ "$REBOOT" -eq 1 ]; then
     echo '  已指定 --reboot，正在重启。'

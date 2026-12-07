@@ -25,6 +25,18 @@ HERE = Path(__file__).resolve().parent
 FORMAT = "dvbip-kernel-update-v4"
 require = kernel.require
 sha256 = kernel.sha256
+# VDEC firmware tables built into linux-6.18.y (histb-vdec-tables.c) on CV200/MV310.
+BUILTIN_HISTB_VDEC_TABLES = (
+    "hisilicon/histb-avsp.bin",
+    "hisilicon/histb-h264-cabac.bin",
+    "hisilicon/histb-hevc-cabac.bin",
+)
+
+
+def obsolete_firmware_for_board(board: str) -> list[str]:
+    if board in ("1001", "1002", "1004", "1006", *kernel.MV310_BOARDS):
+        return list(BUILTIN_HISTB_VDEC_TABLES)
+    return []
 
 
 def relative_name(name: str) -> PurePosixPath:
@@ -442,11 +454,13 @@ def assemble(prepared: dict, variant: str, work: Path, kernel_source: Path, date
     root = work / ("update-" + profile)
     root.mkdir()
     entry = prepared["variants"][variant]
+    obsolete_firmware = obsolete_firmware_for_board(board)
     manifest = {"format": FORMAT, "board": board, "profile": profile, "rf_variant": variant,
                 "kernel_release": release, "kernel_version": metadata["kernel_version"], "release_date": date,
                 **entry["layout"], "kernel_sha256": sha256(entry["container"]),
                 "module_count": metadata["module_count"], "module_hashes": prepared["module_hashes"],
-                "firmware": [], "firmware_files": {}, "dtb": entry["dtb"].name,
+                "firmware": [], "firmware_files": {}, "obsolete_firmware": obsolete_firmware,
+                "dtb": entry["dtb"].name,
                 "dtb_sha256": sha256(entry["dtb"]), "image_sha256": sha256(prepared["source"] / "Image"),
                 "hardware_verified_for_this_package": False, "activation": "next-reboot"}
     if metadata.get("external_firmware_included"):
@@ -486,7 +500,9 @@ def assemble(prepared: dict, variant: str, work: Path, kernel_source: Path, date
         + ("This container embeds separately licensed vendor C51 firmware. Do not redistribute without permission.\n"
            if metadata.get("external_firmware_included") else "") +
         "Host integrity checks are not physical boot, RF or standby acceptance.\n"
-        "Other module releases and unpackaged files are preserved. Firmware and system configuration remain unchanged.\n")
+        "Other module releases and unpackaged files are preserved. Firmware and system configuration remain unchanged.\n"
+        + ("After rebooting into the new kernel, run ./update.sh --cleanup-obsolete to remove VDEC firmware tables now built into the kernel.\n"
+           if obsolete_firmware else ""))
     require(sha256(root / manifest["kernel_container"]) == manifest["kernel_sha256"], "copied kernel integrity mismatch")
     (root / "SHA256SUMS").write_text("".join(f"{digest}  {name}\n" for name, digest in hashes(root).items()))
     require(read_sums(root) == {name: digest for name, digest in hashes(root).items() if name != "SHA256SUMS"}, "package checksum coverage mismatch")

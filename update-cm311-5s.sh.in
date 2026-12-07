@@ -209,6 +209,17 @@ if [ -d "$MODULES_TARGET" ]; then
 else
     echo "  将创建目标模块目录: $MODULES_TARGET"
 fi
+for base in /lib/modules /usr/lib/modules; do
+    if [ "$base" = /usr/lib/modules ] && [ "$base" -ef /lib/modules ]; then
+        continue
+    fi
+    for installed in "$base"/*; do
+        [ -d "$installed" ] || [ -L "$installed" ] || continue
+        [ "$installed" != "$MODULES_TARGET" ] || continue
+        printf '  保留已有模块目录: %s\n' "$installed"
+    done
+done
+echo '  不要删除正在运行版本的模块；确认新内核正常启动后再按需清理旧版 /lib/modules/<旧内核版本>。'
 
 if [ "$CHECK" -eq 1 ]; then
     echo '[4/7] --check：跳过模块安装'

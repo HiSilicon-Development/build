@@ -15,22 +15,29 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 REBOOT=0
 FORCE=0
 CHECK=0
+CLEANUP_OBSOLETE=0
 fail() { printf '错误: %s\n' "$*" >&2; exit 1; }
 usage() {
     echo "用法: $0 [--check] [--reboot] [--force]"
-    echo '更新 CM311-3 (MSO9385) 的 dtb、boot 分区和内核模块；保留 MBOOT/MPOOL/tvconfig 与既有固件，默认不重启。'
+    echo "      $0 --cleanup-obsolete [--check] [--force]"
+    echo '更新 CM311-3 (MSO9385) 的 dtb、boot 分区、内核模块及包内明确列出的固件；保留 MBOOT/MPOOL/tvconfig 与包外既有固件，默认不重启。'
     echo '--check 只读预检：不安装、不生成依赖、不写块设备、不重启。'
     echo '--force 仅跳过板型 compatible 检查；不能跳过分区布局、模块 ABI 或载荷校验。'
+    echo '--cleanup-obsolete 仅在已重启进入目标内核后执行：清理 manifest 声明的废弃固件，不重写内核与模块。'
 }
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --reboot) REBOOT=1; shift ;;
         --force) FORCE=1; shift ;;
         --check) CHECK=1; shift ;;
+        --cleanup-obsolete) CLEANUP_OBSOLETE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; fail "未知参数: $1" ;;
     esac
 done
+if [ "$CLEANUP_OBSOLETE" -eq 1 ] && [ "$REBOOT" -eq 1 ]; then
+    fail '--cleanup-obsolete 不能与 --reboot 同时使用。'
+fi
 [ "$(id -u)" -eq 0 ] || fail '请在 root shell 中运行，或使用 sudo。'
 for command in python3 depmod modinfo blockdev readlink sha256sum dd stat install cp sync find cut; do
     command -v "$command" >/dev/null 2>&1 || fail "缺少命令 $command（需要 Python3、coreutils、util-linux 和 kmod）。"
@@ -124,6 +131,35 @@ def main():
         vm = subprocess.check_output(['modinfo', '-F', 'vermagic', str(ko)], text=True).strip()
         require(vm.startswith(release + ' '), f'模块 vermagic 不匹配 ({vm}): {ko.name}')
 
+    firmware_root = root / 'firmware'
+    firmware_files = {p.relative_to(firmware_root).as_posix():
+                      {'sha256': expected[p.relative_to(root).as_posix()], 'bytes': p.stat().st_size}
+                      for p in firmware_root.rglob('*') if p.is_file()} if firmware_root.is_dir() else {}
+    require(manifest.get('firmware_files', {}) == firmware_files and
+            manifest.get('firmware', []) == sorted(firmware_files), 'manifest 固件清单不匹配')
+    require(firmware_root.is_dir() if firmware_files else not firmware_root.exists(),
+            '固件目录必须包含 manifest 明确列出的文件；无固件包不得包含固件目录')
+    obsolete_firmware = manifest.get('obsolete_firmware', [])
+    require(isinstance(obsolete_firmware, list) and len(set(obsolete_firmware)) == len(obsolete_firmware),
+            'manifest obsolete_firmware 格式无效')
+    for rel in obsolete_firmware:
+        require(isinstance(rel, str) and bool(rel) and not rel.startswith('/') and '\\' not in rel
+                and all(part not in ('', '.', '..') for part in rel.split('/'))
+                and not any(ord(char) < 32 or ord(char) == 127 for char in rel),
+                f'manifest obsolete_firmware 路径不安全: {rel!r}')
+        require(rel not in firmware_files, f'manifest obsolete_firmware 与包内固件冲突: {rel}')
+    require(Path('/lib').resolve(strict=True) in (Path('/lib'), Path('/usr/lib')),
+            '/lib 不是普通目录或标准 merged-usr 链接')
+    if firmware_files:
+        fw_dest = Path('/lib/firmware')
+        require(not fw_dest.is_symlink() and (not fw_dest.exists() or fw_dest.is_dir()),
+                f'安装固件目录不安全: {fw_dest}')
+        for path in firmware_root.rglob('*'):
+            dest = fw_dest / path.relative_to(firmware_root)
+            require(not dest.is_symlink(), f'固件目标路径是符号链接，需人工检查: {dest}')
+            if dest.exists():
+                require(dest.is_dir() if path.is_dir() else dest.is_file(), f'固件目标类型冲突: {dest}')
+
     dtb_dev = Path('/dev/disk/by-partlabel/dtb').resolve(strict=True)
     boot_dev = Path('/dev/disk/by-partlabel/boot').resolve(strict=True)
     rootfs_dev = Path('/dev/disk/by-partlabel/rootfs').resolve(strict=True)
@@ -181,18 +217,98 @@ if [ -d "$MODULES_TARGET" ]; then
 else
     echo "  将创建目标模块目录: $MODULES_TARGET"
 fi
+for base in /lib/modules /usr/lib/modules; do
+    if [ "$base" = /usr/lib/modules ] && [ "$base" -ef /lib/modules ]; then
+        continue
+    fi
+    for installed in "$base"/*; do
+        [ -d "$installed" ] || [ -L "$installed" ] || continue
+        [ "$installed" != "$MODULES_TARGET" ] || continue
+        printf '  保留已有模块目录: %s\n' "$installed"
+    done
+done
+echo '  不要删除正在运行版本的模块；确认新内核正常启动后再按需清理旧版 /lib/modules/<旧内核版本>。'
+OBSOLETE_FOUND=$(python3 - "$SCRIPT_DIR/manifest.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+manifest = json.loads(Path(sys.argv[1]).read_text())
+fw_root = Path('/lib/firmware')
+for rel in manifest.get('obsolete_firmware', []):
+    target = fw_root / rel
+    if target.is_file() and not target.is_symlink():
+        print(rel)
+PY
+)
+if [ -n "$OBSOLETE_FOUND" ]; then
+    echo '  检测到已废弃固件残留（安装阶段不会自动删除）：'
+    printf '%s\n' "$OBSOLETE_FOUND" | while IFS= read -r rel; do
+        printf '    - /lib/firmware/%s\n' "$rel"
+    done
+    if [ "$CLEANUP_OBSOLETE" -eq 0 ]; then
+        printf '  建议：重启进入 %s 后，执行 sudo %s --cleanup-obsolete 安全清理上述旧固件。\n' "$KERNEL_RELEASE" "$0"
+    fi
+fi
+if [ "$CLEANUP_OBSOLETE" -eq 1 ]; then
+    if [ "$RUNNING_RELEASE" != "$KERNEL_RELEASE" ]; then
+        fail "必须先重启进入目标内核 $KERNEL_RELEASE 后才能执行 --cleanup-obsolete（当前运行: $RUNNING_RELEASE）。"
+    fi
+    if [ -z "$OBSOLETE_FOUND" ]; then
+        echo '[4/7] --cleanup-obsolete：未检测到可清理的旧固件残留，无需操作。'
+        exit 0
+    fi
+    if [ "$CHECK" -eq 1 ]; then
+        echo '[4/7] --cleanup-obsolete --check：以上旧固件可安全清理；只读模式未删除任何文件。'
+        exit 0
+    fi
+    echo '[4/7] --cleanup-obsolete：清理 manifest 声明的废弃固件文件'
+    python3 - "$SCRIPT_DIR/manifest.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+manifest = json.loads(Path(sys.argv[1]).read_text())
+fw_root = Path('/lib/firmware')
+removed = 0
+for rel in manifest.get('obsolete_firmware', []):
+    target = fw_root / rel
+    if target.is_file() and not target.is_symlink():
+        target.unlink()
+        print(f'  已删除: {target}')
+        removed += 1
+        parent = target.parent
+        while parent != fw_root and parent.is_dir():
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+print(f'  清理完成，共删除 {removed} 个旧固件文件；未修改内核分区或模块。')
+PY
+    sync
+    exit 0
+fi
 
 if [ "$CHECK" -eq 1 ]; then
-    echo '[4/7] --check：跳过模块安装'
+    echo '[4/7] --check：跳过模块和固件安装'
     echo '[5/7] --check：跳过 depmod'
     echo '[6/7] --check：跳过 dtb 与 boot 分区写入和读回'
     echo '[7/7] 只读预检通过；未安装、未写块设备、未重启。'
     exit 0
 fi
 
-echo '[4/7] 覆盖安装内核模块，不更改 /lib/firmware'
-mkdir -p "$MODULES_TARGET"
-cp -a "$MODULES_SOURCE/." "$MODULES_TARGET/"
+umask 022
+echo '[4/7] 覆盖安装内核模块和包内固件，不删除已有目录'
+install -d -o 0 -g 0 -m 0755 "$MODULES_TARGET"
+cp -a --no-preserve=ownership "$MODULES_SOURCE/." "$MODULES_TARGET/"
+if [ -d "$SCRIPT_DIR/firmware" ]; then
+    install -d -o 0 -g 0 -m 0755 /lib/firmware
+    cp -a --no-preserve=ownership "$SCRIPT_DIR/firmware/." /lib/firmware/
+    echo '  已安装包内固件: /lib/firmware/（merged-usr 系统对应 /usr/lib/firmware/）'
+else
+    echo '  包内无运行时固件；未更改目标 /lib/firmware。'
+fi
 
 echo '[5/7] 重新生成目标内核的模块依赖'
 depmod -a "$KERNEL_RELEASE"
@@ -225,10 +341,11 @@ verify(sys.argv[1], sys.argv[2], sys.argv[3])
 verify(sys.argv[4], sys.argv[5], sys.argv[6])
 PY
 
-echo '[7/7] 内核、DTB 和模块更新完成'
+echo '[7/7] 内核、DTB、模块和固件更新完成'
 echo "  当前仍在运行: $RUNNING_RELEASE"
 echo "  重启后应运行: $KERNEL_RELEASE"
-echo '  未修改 MBOOT、MPOOL（出厂 MAC/SN）、tvconfig、固件或系统配置。'
+echo '  已保留旧模块目录；确认新内核正常启动后，可按需手动删除旧版 /lib/modules/<旧内核版本>。'
+echo '  未修改 MBOOT、MPOOL（出厂 MAC/SN）、tvconfig、包外既有固件或系统配置。'
 if [ "$REBOOT" -eq 1 ]; then
     echo '  按 --reboot 请求执行重启...'
     reboot
