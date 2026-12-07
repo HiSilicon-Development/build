@@ -1,0 +1,372 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Shared kernel updater for validated public and firmware-inclusive packages.
+set -eu
+
+BOARD="@BOARD@"
+KERNEL_RELEASE="@RELEASE@"
+IMAGE_FILE="@IMAGE@"
+EXPECTED_BYTES=@BYTES@
+EXPECTED_SHA="@SHA256@"
+DEFAULT_PARTITION="@PARTITION@"
+VARIANT="@VARIANT@"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+REBOOT=0
+FORCE=0
+CHECK=0
+PARTITION=
+fail() { printf '错误: %s\n' "$*" >&2; exit 1; }
+usage() {
+    echo "用法: $0 [--check] [--reboot] [--force] [--kernel-partition DEV]"
+    echo '覆盖安装本板内核和模块，以及包内明确列出的固件；保留旧模块及包外文件，默认不重启。'
+    echo '--check 只读预检：不安装、不生成依赖、不写块设备、不重启。'
+    echo '--force 仅跳过板型检查；不能跳过 RF、分区布局或载荷校验。'
+    echo '--kernel-partition DEV 仅接受本板目标分区的同一块设备（允许别名）。'
+}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --kernel-partition) [ "$#" -ge 2 ] && [ -n "$2" ] || fail '缺少分区参数'; PARTITION=$2; shift 2 ;;
+        --reboot) REBOOT=1; shift ;;
+        --force) FORCE=1; shift ;;
+        --check) CHECK=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; fail "未知参数: $1" ;;
+    esac
+done
+[ "$(id -u)" -eq 0 ] || fail '请在 root shell 中运行，或使用 sudo。'
+for command in python3 depmod modinfo blockdev readlink sha256sum dd stat install cp sync find mktemp rm cut; do
+    command -v "$command" >/dev/null 2>&1 || fail "缺少命令 $command（需要 Python3、coreutils、util-linux 和 kmod）。"
+done
+if [ "$REBOOT" -eq 1 ] && [ "$CHECK" -eq 0 ]; then
+    command -v reboot >/dev/null 2>&1 || fail '缺少 reboot 命令。'
+fi
+PARTITION=${PARTITION:-$DEFAULT_PARTITION}
+MODULES_SOURCE="$SCRIPT_DIR/modules/$KERNEL_RELEASE"
+MODULES_TARGET="/lib/modules/$KERNEL_RELEASE"
+
+echo '[1/7] 检测运行内核、目标内核和板型'
+RUNNING_RELEASE=$(uname -r)
+printf '  正在运行: %s\n  将要安装: %s\n  目标板型: %s (%s)\n' "$RUNNING_RELEASE" "$KERNEL_RELEASE" "$BOARD" "$VARIANT"
+if [ "$RUNNING_RELEASE" = "$KERNEL_RELEASE" ]; then
+    echo '  同版本覆盖更新；新模块和内核仍需重启后生效。'
+else
+    echo '  跨版本更新；保留当前运行内核的模块，重启后再考虑清理。'
+fi
+
+echo '[2/7] 校验完整载荷、ARM64 模块、RF 和 eMMC 分区布局'
+# The same read-only preflight is used by --check and a real installation.
+# Python avoids newline/path parsing ambiguity and creates no temporary files.
+python3 - "$SCRIPT_DIR" "$BOARD" "$KERNEL_RELEASE" "$IMAGE_FILE" "$EXPECTED_BYTES" "$EXPECTED_SHA" "$DEFAULT_PARTITION" "$VARIANT" "$PARTITION" "$FORCE" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def text(path):
+    return Path(path).read_bytes().replace(b'\0', b' ').decode('utf-8', 'replace').strip()
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as stream:
+        for data in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(data)
+    return h.hexdigest()
+
+
+def number(path):
+    return int(Path(path).read_text().strip())
+
+
+def block_id(path):
+    info = os.stat(path)
+    require(stat.S_ISBLK(info.st_mode), f'目标不是块设备: {path}')
+    return info.st_rdev
+
+
+def enabled(node, root):
+    while True:
+        status = node / 'status'
+        if status.exists() and text(status) not in ('ok', 'okay'):
+            return False
+        if node == root:
+            return True
+        node = node.parent
+
+
+def rf_variant():
+    evidence = {'r858': [], 'mxl214': []}
+    compatibles = {'hisilicon,hi3130': 'r858', 'rafael,r858': 'r858',
+                   'maxlinear,mxl214': 'mxl214', 'maxlinear,mxl214c': 'mxl214'}
+    roots = []
+    for name in ('/sys/firmware/devicetree/base', '/proc/device-tree'):
+        root = Path(name).resolve()
+        if root.is_dir() and root not in roots:
+            roots.append(root)
+            for prop in root.rglob('compatible'):
+                if prop.parent == root or not enabled(prop.parent, root):
+                    continue
+                for value in prop.read_bytes().split(b'\0'):
+                    variant = compatibles.get(value.decode('ascii', 'replace'))
+                    if variant:
+                        evidence[variant].append(str(prop.parent))
+    # Only bound I2C devices count; a loaded module or an unbound device name
+    # alone is not evidence of hardware. Include bindings even if OF disagrees.
+    for device in Path('/sys/bus/i2c/devices').glob('*'):
+        driver = device / 'driver'
+        if not driver.is_symlink():
+            continue
+        name = driver.resolve().name
+        variant = {'hi3130': 'r858', 'r858': 'r858',
+                   'mxl214': 'mxl214', 'mxl214c': 'mxl214'}.get(name)
+        if variant:
+            evidence[variant].append(f'{device} -> {name}')
+        of_node = device / 'of_node'
+        if of_node.is_dir() and (of_node / 'compatible').is_file():
+            for value in (of_node / 'compatible').read_bytes().split(b'\0'):
+                variant = compatibles.get(value.decode('ascii', 'replace'))
+                if variant:
+                    evidence[variant].append(f'{device} bound OF {value!r}')
+    found = [variant for variant, sources in evidence.items() if sources]
+    require(len(found) != 2, f'RF 证据冲突：同时发现 R858/Hi3130 和 MxL214: {evidence}；禁止写入。')
+    require(found, '无法确定 IP1004 RF：需要已启用的 hisilicon,hi3130 / rafael,r858 或 maxlinear,mxl214 live OF 节点，或已绑定 RF I2C 驱动；不按 RAM/eMMC 容量猜测。')
+    require(found[0] == variant_expected, f'RF 不匹配：包为 {variant_expected}，本机为 {found[0]}: {evidence[found[0]]}；--force 不能跳过。')
+    print(f'  RF 已确认: {found[0]} ({"; ".join(evidence[found[0]])})')
+
+
+try:
+    root_arg, board, release, image, size_arg, sha, default, variant_expected, target, force = sys.argv[1:]
+    root = Path(root_arg)
+    require(board in ('1001', '1002', '1004', '1006', 'hg680ka'), '无效的包板型。')
+    board_suffix = '-hg680ka-mv310' if board == 'hg680ka' else '-dvbip-' + board
+    release_match = re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+_-]*' + re.escape(board_suffix) +
+                                r'(?:-[A-Za-z0-9][A-Za-z0-9._+-]*)?', release)
+    require(release_match is not None and len(release) < 64, '内核 release 与板型不匹配。')
+    require(re.fullmatch(r'[A-Za-z0-9_.-]+', image) and image not in ('.', '..'), '无效的内核文件名。')
+    require(re.fullmatch(r'[0-9]+', size_arg) and re.fullmatch(r'[0-9a-f]{64}', sha), '无效的容器容量或 SHA256。')
+    expected_bytes = int(size_arg)
+    require(variant_expected in (('r858', 'mxl214') if board == '1004' else ('none',)), '包的 RF variant 参数无效。')
+    if force == '0':
+        models = [text(p) for p in ('/sys/firmware/devicetree/base/model', '/proc/device-tree/model') if Path(p).is_file()]
+        if board == 'hg680ka':
+            compatibles = [Path(p).read_bytes().split(b'\0') for p in
+                           ('/sys/firmware/devicetree/base/compatible', '/proc/device-tree/compatible')
+                           if Path(p).is_file()]
+            matched = (any(m.startswith('FiberHome HG680-KA') for m in models) or
+                       any(b'fiberhome,hg680-ka' in values and b'hisilicon,hi3798mv310' in values
+                           for values in compatibles))
+        else:
+            cmdline = Path('/proc/cmdline').read_text().split()
+            matched = (any(m.startswith(f'Gehua DVB-IP{board}') for m in models) or
+                       f'DVBIP {board} ARM64' in models or f'dvbip.model={board}' in cmdline)
+        require(matched, f'本机板型不匹配 {board}；仅在独立确认板型后使用 --force。')
+    else:
+        print('  已指定 --force：仅跳过板型检测。')
+    if board == '1004':
+        rf_variant()
+
+    # Reject all symlinks and non-regular payload objects, not just .ko files.
+    files = set()
+    for directory, dirs, names in os.walk(root, followlinks=False):
+        for name in dirs + names:
+            path = Path(directory) / name
+            mode = path.lstat().st_mode
+            require(stat.S_ISDIR(mode) or stat.S_ISREG(mode), f'载荷存在链接或非普通文件: {path}')
+            relative = path.relative_to(root).as_posix()
+            require(not any(ord(char) < 32 or ord(char) == 127 for char in relative), f'载荷路径包含控制字符: {relative!r}')
+            if stat.S_ISREG(mode):
+                files.add(relative)
+    for name in ('SHA256SUMS', 'manifest.json', 'update.sh', 'README.txt', image):
+        require(name in files and (root / name).stat().st_size > 0, f'缺失或无效的载荷: {name}')
+    sums = {}
+    for line in (root / 'SHA256SUMS').read_text(encoding='utf-8').splitlines():
+        match = re.fullmatch(r'([0-9a-fA-F]{64}) [ *](.+)', line)
+        require(match is not None, f'SHA256SUMS 格式无效: {line!r}')
+        value, name = match.groups()
+        require(name in files and name != 'SHA256SUMS' and name not in sums, f'SHA256SUMS 路径无效、重复或文件缺失: {name}')
+        sums[name] = value.lower()
+    require(set(sums) == files - {'SHA256SUMS'}, f'SHA256SUMS 未完整覆盖全部文件: {sorted((files - {"SHA256SUMS"}) - set(sums))}')
+    for name, value in sums.items():
+        require(digest(root / name) == value, f'更新包 SHA256 不匹配: {name}；未安装任何文件。')
+    require((root / image).stat().st_size == expected_bytes and sums[image] == sha, '内核容器容量或 SHA256 与安装器不匹配。')
+    manifest = json.loads((root / 'manifest.json').read_text())
+    version = manifest.get('kernel_version')
+    require(isinstance(version, str) and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+_-]*', version) and
+            release.startswith(version) and re.fullmatch(re.escape(board_suffix) +
+            r'(?:-[A-Za-z0-9][A-Za-z0-9._+-]*)?', release[len(version):]),
+            'manifest 内核版本与 release 不匹配。')
+    for key, value in {'format': 'dvbip-kernel-update-v4', 'board': board,
+                       'rf_variant': variant_expected, 'kernel_release': release, 'kernel_container': image,
+                       'kernel_bytes': expected_bytes, 'kernel_sha256': sha, 'kernel_partition': default}.items():
+        require(manifest.get(key) == value, f'manifest.json 字段不匹配: {key}')
+    module_root = root / 'modules' / release
+    require(module_root.is_dir(), '缺失模块目录。')
+    require({p.name for p in (root / 'modules').iterdir()} == {release}, 'modules 包含错误的 release 目录。')
+    modules = list(module_root.rglob('*.ko'))
+    require(modules, '更新包中没有内核模块。')
+    require(not any(p.name in ('build', 'source') for p in module_root.rglob('*')), '模块载荷中存在构建机 build/source 路径。')
+    require(manifest.get('module_count') == len(modules), 'manifest 模块数量不匹配。')
+    module_hashes = {p.relative_to(module_root).as_posix(): sums[p.relative_to(root).as_posix()]
+                     for p in module_root.rglob('*') if p.is_file()}
+    require(manifest.get('module_hashes') == module_hashes, 'manifest 模块清单不匹配。')
+    firmware_root = root / 'firmware'
+    firmware_files = {p.relative_to(firmware_root).as_posix():
+                      {'sha256': sums[p.relative_to(root).as_posix()], 'bytes': p.stat().st_size}
+                      for p in firmware_root.rglob('*') if p.is_file()}
+    require(manifest.get('firmware_files') == firmware_files and
+            manifest.get('firmware') == sorted(firmware_files), 'manifest 固件清单不匹配。')
+    require(firmware_root.is_dir() if firmware_files else not firmware_root.exists(),
+            '固件目录必须包含 manifest 明确列出的文件；无固件包不得包含固件目录。')
+    for module in modules:
+        with module.open('rb') as stream:
+            header = stream.read(20)
+        require(header[:6] == b'\x7fELF\x02\x01' and
+                int.from_bytes(header[16:18], 'little') == 1 and
+                int.from_bytes(header[18:20], 'little') == 183,
+                f'模块不是 little-endian AArch64 ET_REL ELF: {module}')
+        magic = subprocess.check_output(['modinfo', '-F', 'vermagic', str(module)], text=True).split()
+        require(magic and magic[0] == release and 'aarch64' in magic, f'模块 release/ARM64 vermagic 不匹配: {module} ({" ".join(magic)})')
+
+    # Geometry is bound to the package policy and checked against live sysfs.
+    # All sysfs start/size values are 512-byte sectors, regardless of block size.
+    mib = 2048
+    lengths = @PREFIX_MIB@
+    kernel_number = @KERNEL_NUMBER@
+    root_number = @ROOT_NUMBER@
+    for key, value in {'partition_prefix_mib': lengths, 'kernel_partition_number': kernel_number,
+                       'rootfs_partition_number': root_number}.items():
+        require(manifest.get(key) == value, f'manifest 分区策略不匹配: {key}')
+    expected_default = f'/dev/mmcblk0p{kernel_number}'
+    require(default == expected_default, '包的默认内核分区与 DTS 不一致。')
+    require(expected_bytes == lengths[kernel_number - 1] * 1024 * 1024, '包的内核容器长度与板型分区不一致。')
+    disk = Path('/sys/class/block/mmcblk0').resolve(strict=True)
+    disk_id = block_id('/dev/mmcblk0')
+    require(text(disk / 'dev') == f'{os.major(disk_id)}:{os.minor(disk_id)}' and not (disk / 'partition').exists(), 'mmcblk0 的 sysfs/设备身份不一致。')
+    require(Path(f'/sys/dev/block/{os.major(disk_id)}:{os.minor(disk_id)}').resolve(strict=True) == disk,
+            'mmcblk0 sysfs canonical 身份不一致。')
+    disk_sectors = number(disk / 'size')
+    expected_numbers = set(range(1, root_number + 1))
+    actual_numbers = {number(child / 'partition') for child in disk.iterdir() if (child / 'partition').is_file()}
+    require(actual_numbers == expected_numbers, f'eMMC 分区布局不匹配: 分区号 {sorted(actual_numbers)}，应为 {sorted(expected_numbers)}；拒绝原厂/21 分区布局。')
+    start = 0
+    for index in range(1, root_number + 1):
+        name = f'mmcblk0p{index}'
+        node = Path('/sys/class/block') / name
+        resolved = node.resolve(strict=True)
+        require(resolved.parent == disk and number(node / 'partition') == index, f'分区父设备或编号不匹配: {name}')
+        device_id = block_id('/dev/' + name)
+        require(text(node / 'dev') == f'{os.major(device_id)}:{os.minor(device_id)}', f'分区 sysfs/设备身份不一致: {name}')
+        require(Path(f'/sys/dev/block/{os.major(device_id)}:{os.minor(device_id)}').resolve(strict=True) == resolved, f'分区 sysfs canonical 身份不一致: {name}')
+        size = lengths[index - 1] * mib if index < root_number else disk_sectors - start
+        require(size > 0 and number(node / 'start') == start and number(node / 'size') == size,
+                f'eMMC 布局不匹配: {name} start/size={number(node / "start")}/{number(node / "size")} sectors，应为 {start}/{size}；禁止写入。')
+        start += size
+    require(block_id(target) == block_id(default), f'指定设备 {target} 不是 {default} 的同一块分区；--kernel-partition 不能跳过布局。')
+    require(int(subprocess.check_output(['blockdev', '--getsize64', target], text=True)) == expected_bytes, '内核目标块设备容量不匹配。')
+    print(f'  内核写入目标: {os.path.realpath(target)} ({expected_bytes} 字节)，布局和 rootfs 边界已确认。')
+
+    # Prevent cp from traversing existing destination symlinks or replacing a
+    # directory with a file. /lib itself may be the standard merged-usr link.
+    require(Path('/lib').resolve(strict=True) in (Path('/lib'), Path('/usr/lib')),
+            '/lib 不是普通目录或标准 merged-usr 链接。')
+    destinations = [(module_root, Path('/lib/modules') / release)]
+    parents = [Path('/lib/modules')]
+    if firmware_files:
+        destinations.append((firmware_root, Path('/lib/firmware')))
+        parents.append(Path('/lib/firmware'))
+    for parent in parents:
+        require(not parent.is_symlink() and (not parent.exists() or parent.is_dir()),
+                f'安装父目录不安全: {parent}')
+    for source, destination in destinations:
+        require(not destination.is_symlink() and (not destination.exists() or destination.is_dir()), f'目标目录不安全: {destination}')
+        for path in source.rglob('*'):
+            dest = destination / path.relative_to(source)
+            require(not dest.is_symlink(), f'包内文件的目标路径是符号链接，需人工检查: {dest}')
+            if dest.exists():
+                require(dest.is_dir() if path.is_dir() else dest.is_file(), f'目标文件类型冲突: {dest}')
+    print(f'  全部 {len(sums)} 个文件 SHA256 和 {len(modules)} 个 ARM64 模块已通过预检。')
+except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+    print(f'错误: {error}', file=sys.stderr)
+    sys.exit(1)
+PY
+PARTITION=$(readlink -f -- "$PARTITION")
+
+echo '[3/7] 检查目标模块目录和已有版本，保留残留文件'
+if [ -d "$MODULES_TARGET" ]; then
+    printf '  已有目标目录: %s；仅覆盖包内文件，不删除目录。\n' "$MODULES_TARGET"
+    find "$MODULES_TARGET" \( -type f -o -type l \) -print |
+    while IFS= read -r installed; do
+        relative=${installed#"$MODULES_TARGET"/}
+        if [ ! -e "$MODULES_SOURCE/$relative" ] || [ -L "$installed" ]; then
+            printf '  保留目标目录中的包外文件（可能为残留或自装文件）: %s\n' "$installed"
+        fi
+    done
+else
+    printf '  将新建模块目录: %s\n' "$MODULES_TARGET"
+fi
+for base in /lib/modules /usr/lib/modules; do
+    if [ "$base" = /usr/lib/modules ] && [ "$base" -ef /lib/modules ]; then
+        continue
+    fi
+    for installed in "$base"/*; do
+        [ -d "$installed" ] || [ -L "$installed" ] || continue
+        [ "$installed" != "$MODULES_TARGET" ] || continue
+        printf '  保留已有模块目录: %s\n' "$installed"
+    done
+done
+echo '  不要删除正在运行版本的模块；包外文件不一定是残留，请重启确认后再人工清理。'
+if [ "$CHECK" -eq 1 ]; then
+    echo '[4/7] --check：跳过模块和固件安装'
+    echo '[5/7] --check：跳过 depmod'
+    echo '[6/7] --check：跳过内核分区写入和读回'
+    echo '[7/7] 只读预检通过；未安装、未写块设备、未重启。'
+    exit 0
+fi
+
+umask 022
+echo '[4/7] 覆盖安装内核模块和包内固件，不删除已有目录'
+install -d -o 0 -g 0 -m 0755 "$MODULES_TARGET"
+cp -a --no-preserve=ownership "$MODULES_SOURCE/." "$MODULES_TARGET/"
+printf '  模块: %s\n' "$MODULES_TARGET"
+if [ -d "$SCRIPT_DIR/firmware" ]; then
+    install -d -o 0 -g 0 -m 0755 /lib/firmware
+    cp -a --no-preserve=ownership "$SCRIPT_DIR/firmware/." /lib/firmware/
+    echo '  已安装包内固件: /lib/firmware/（merged-usr 系统对应 /usr/lib/firmware/）'
+else
+    echo '  包内无运行时固件；未访问或更改目标 /lib/firmware。'
+fi
+echo '[5/7] 重新生成目标内核的模块依赖'
+depmod -a "$KERNEL_RELEASE"
+
+echo '[6/7] 写入内核分区并完整读回校验 SHA256'
+readback=$(mktemp /tmp/dvbip-kernel-readback.XXXXXX)
+trap 'rm -f "$readback"' EXIT
+trap 'exit 1' HUP INT TERM
+dd if="$SCRIPT_DIR/$IMAGE_FILE" of="$PARTITION" bs=4M conv=fsync status=none
+dd if="$PARTITION" of="$readback" bs=4M status=none
+[ "$(stat -c %s "$readback")" -eq "$EXPECTED_BYTES" ] || fail '内核分区完整读回长度不匹配，请勿重启。'
+[ "$(sha256sum "$readback" | cut -d ' ' -f1)" = "$EXPECTED_SHA" ] || fail '内核分区完整读回 SHA256 不匹配，请勿重启，先检查写入故障。'
+rm -f "$readback"
+trap - EXIT HUP INT TERM
+sync
+
+echo '[7/7] 内核、模块和固件更新完成'
+printf '  当前仍在运行: %s\n  重启后应运行: %s\n' "$RUNNING_RELEASE" "$KERNEL_RELEASE"
+echo '  已保留旧模块和包外文件；确认新内核正常启动后再清理已确认的残留。'
+echo '  未修改账户或网络配置。'
+if [ "$REBOOT" -eq 1 ]; then
+    echo '  已指定 --reboot，正在重启。'
+    reboot
+else
+    echo '  请自行重启以启用本次更新。'
+fi
