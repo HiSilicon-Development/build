@@ -783,6 +783,8 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
     run([*make, f"-j{jobs}", "prepare"])
     release = run([*make, "-s", "kernelrelease"], capture=True).strip()
     require(release == version + suffix, f"unexpected board kernel release: {release!r}")
+    use_mv310_tfa = ec and (el3 == "tfa" or mv310_tfa)
+    use_cm311_tfa = cm311 and (el3 == "tfa" or cm311_5s_tfa)
     # Resolve every selected DTB's PM requirements before compiling the one
     # shared Image/module set. Each handoff is still paired with its own DTB.
     dtbs = {}
@@ -794,7 +796,7 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
         if ec:
             mv310_bootargs = HG680KA_BOOTARGS if board == "hg680ka" else HG680KB_BOOTARGS
             run(["fdtput", "-t", "s", dtb, "/chosen", "bootargs", mv310_bootargs])
-            if mv310_tfa:
+            if use_mv310_tfa:
                 patch_mv310_tfa_dtb(dtb)
         elif cm311:
             run(["fdtput", "-t", "s", dtb, "/chosen", "bootargs", CM311_5S_BOOTARGS])
@@ -816,8 +818,7 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
     variant_metadata = {}
     all_flags = set()
     use_tfa = ((board in CV200_BOARDS and el3 == "tfa") or
-               (ec and mv310_tfa) or
-               (cm311 and (el3 == "tfa" or cm311_5s_tfa)))
+               use_mv310_tfa or use_cm311_tfa)
     board_el3 = "tfa" if use_tfa else "legacy"
     cm311_bl31_path: Path | None = None
     cm311_bundle_uimage_path: Path | None = None
@@ -1025,9 +1026,9 @@ def main() -> int:
     parser.add_argument("--c51-firmware", type=Path,
                         help=f"matching C51 raw binary or BSP word array (default: {CV200_C51_DEFAULT})")
     parser.add_argument("--el3", choices=("tfa", "legacy"), default="tfa",
-                        help="EL3 runtime for CV200 and CM311-5S boards (default: tfa)")
+                        help="EL3 runtime for CV200, MV310, and CM311-5S boards (default: tfa)")
     parser.add_argument("--mv310-tfa", action="store_true",
-                        help="use TF-A BL31 (plat/hisilicon/hi3798mv310) with PSCI DTB overlay for HG680-KA/KB")
+                        help="force TF-A BL31 (plat/hisilicon/hi3798mv310) for HG680-KA/KB (enabled by default with --el3 tfa)")
     parser.add_argument("--cm311-5s-tfa", action="store_true",
                         help="force TF-A BL31 and standalone A32 bundle for cm311-5s (enabled by default with --el3 tfa)")
     parser.add_argument("--tfa-dir", type=Path,
@@ -1051,7 +1052,7 @@ def main() -> int:
     tfa_plats: list[str] = []
     if args.el3 == "tfa" and any(board in CV200_BOARDS for board in boards):
         tfa_plats.append("dvbip")
-    if args.mv310_tfa and any(board in MV310_BOARDS for board in boards):
+    if (args.el3 == "tfa" or args.mv310_tfa) and any(board in MV310_BOARDS for board in boards):
         tfa_plats.append("hi3798mv310")
     if (args.el3 == "tfa" or args.cm311_5s_tfa) and "cm311-5s" in boards:
         tfa_plats.append("gk6323v100c")
