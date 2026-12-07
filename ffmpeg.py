@@ -153,16 +153,18 @@ def collect_licenses(source, licenses):
     })
 
 
-def check_configuration(build, workspace):
+def check_configuration(build, workspace, sysroot=Path("/")):
     config = (build / "ffbuild/config.mak").read_text()
     match = re.search(r"^FFMPEG_CONFIGURATION=(.*)$", config, re.MULTILINE)
     if not match:
         raise RuntimeError("configure did not produce FFMPEG_CONFIGURATION")
     configuration = match.group(1)
-    if re.search(r"/home/|/root/|/runner/|/workspace|/tmp/|/opt/|/var/jenkins_home", configuration):
+    if re.search(r"/home/|/root/|/Users/|/runner/|/workspace|/tmp/|/opt/|/var/jenkins_home", configuration):
         raise RuntimeError("Public FFMPEG_CONFIGURATION contains a build-host path")
     if str(workspace) in configuration:
         raise RuntimeError("Public FFMPEG_CONFIGURATION contains the workspace path")
+    if sysroot != Path("/") and str(sysroot) in configuration:
+        raise RuntimeError("Public FFMPEG_CONFIGURATION contains the sysroot path")
     required = [f"CONFIG_{name.upper()}=yes" for name in LIBRARIES]
     required += ["CONFIG_FFMPEG=yes", "CONFIG_FFPROBE=yes", "CONFIG_V4L2_M2M=yes",
                  "CONFIG_V4L2_REQUEST=yes", "CONFIG_LIBDRM=yes", "CONFIG_LIBUDEV=yes"]
@@ -173,6 +175,79 @@ def check_configuration(build, workspace):
     if missing:
         raise RuntimeError("configure disabled required features: " + ", ".join(missing))
     return configuration
+
+
+def sanitize_host_paths(value, workspace, sysroot):
+    replacements = [(str(workspace), "<workspace>")]
+    if sysroot != Path("/"):
+        replacements.append((str(sysroot), "<sysroot>"))
+    if isinstance(value, str):
+        for raw, token in replacements:
+            value = value.replace(raw, token)
+        return value
+    if isinstance(value, list):
+        return [sanitize_host_paths(item, workspace, sysroot) for item in value]
+    if isinstance(value, dict):
+        return {k: sanitize_host_paths(v, workspace, sysroot) for k, v in value.items()}
+    return value
+
+
+def forbidden_path_tokens(workspace, sysroot):
+    tokens = {
+        b"/home/", b"/root/", b"/Users/", b"/runner/",
+        b"/workspace/", b"/var/jenkins_home/",
+    }
+    for root in (workspace, sysroot):
+        if root == Path("/"):
+            continue
+        tokens.add(str(root).encode("utf-8"))
+        parts = root.parts
+        # Also block the workspace project directory name under /home/<user>/<project>
+        # so stripped relative/parent paths cannot leak local project folders.
+        if len(parts) >= 4 and parts[1] in ("home", "root", "Users"):
+            tokens.add(f"/{parts[1]}/{parts[2]}".encode("utf-8"))
+            tokens.add(f"/{parts[1]}/{parts[2]}/{parts[3]}".encode("utf-8"))
+            if len(parts[2]) >= 4 and parts[2] not in ("root", "user", "build", "admin"):
+                tokens.add(parts[2].encode("utf-8"))
+            if len(parts[3]) >= 4 and parts[3] not in ("work", "build", "src", "code"):
+                tokens.add(parts[3].encode("utf-8"))
+    return sorted(tokens)
+
+
+def audit_no_host_paths(roots, workspace, sysroot):
+    tokens = forbidden_path_tokens(workspace, sysroot)
+    leaks = []
+    for root in roots:
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            data = path.read_bytes()
+            for token in tokens:
+                if token in data:
+                    leaks.append(f"{path.name}: matched {token.decode('utf-8', 'replace')!r}")
+                    break
+    if leaks:
+        raise RuntimeError("Build-host or workspace path leaked into release output: " + "; ".join(leaks))
+
+
+def create_sysroot_wrappers(wrapper_dir, sysroot):
+    wrapper_dir.mkdir(parents=True, exist_ok=True)
+    inc_multi = shlex.quote(str(sysroot / "usr/include/aarch64-linux-gnu"))
+    inc_root = shlex.quote(str(sysroot / "usr/include"))
+    lib_multi = shlex.quote(str(sysroot / "usr/lib/aarch64-linux-gnu"))
+    sysroot_q = shlex.quote(str(sysroot))
+    for tool in ("aarch64-linux-gnu-gcc", "aarch64-linux-gnu-g++"):
+        real_tool = shutil.which(tool)
+        if not real_tool:
+            raise RuntimeError(f"Cross compiler not found on PATH: {tool}")
+        wrapper = wrapper_dir / tool
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f"exec {shlex.quote(real_tool)} --sysroot={sysroot_q} "
+            f"-isystem {inc_multi} -isystem {inc_root} "
+            f"-B {lib_multi} -L {lib_multi} \"$@\"\n"
+        )
+        wrapper.chmod(0o755)
 
 
 def audit_elf(path, cwd, env, *, public_abi=True):
@@ -201,7 +276,7 @@ def audit_elf(path, cwd, env, *, public_abi=True):
     }
 
 
-def audit_payload(payload, cwd, env):
+def audit_payload(payload, cwd, env, sysroot=Path("/")):
     private = payload / "lib/hivxe-ffmpeg"
     records = {}
     queue = []
@@ -213,6 +288,15 @@ def audit_payload(payload, cwd, env):
                 raise RuntimeError(f"Incorrect relocatable runpath in {path}: {record['runpath']}")
             records[path.relative_to(payload).as_posix()] = record
             queue.extend(record["needed"])
+    search_dirs = (
+        (
+            sysroot / "lib/aarch64-linux-gnu",
+            sysroot / "usr/lib/aarch64-linux-gnu",
+            sysroot / "usr/aarch64-linux-gnu/lib",
+        )
+        if sysroot != Path("/")
+        else SYSTEM_LIBRARY_DIRS
+    )
     dependencies = {}
     while queue:
         name = queue.pop()
@@ -226,13 +310,18 @@ def audit_payload(payload, cwd, env):
             continue
         if name.startswith(("libav", "libsw")):
             raise RuntimeError(f"FFmpeg dependency is missing from the private payload: {name}")
-        candidate = next((directory / name for directory in SYSTEM_LIBRARY_DIRS
+        candidate = next((directory / name for directory in search_dirs
                           if (directory / name).is_file()), None)
         if candidate is None:
-            raise RuntimeError(f"ARM64 runtime dependency is missing: {name}; run scripts/install-deps.sh")
+            raise RuntimeError(f"ARM64 runtime dependency is missing: {name}; check sysroot or run scripts/install-deps.sh")
         record = audit_elf(candidate, cwd, env, public_abi=False)
-        record["provider"] = "apt-installed ARM64 system runtime (not bundled)"
-        record["path"] = str(candidate)
+        record["provider"] = (
+            "Debian 12 bookworm ARM64 sysroot runtime (not bundled)"
+            if sysroot != Path("/")
+            else "apt-installed ARM64 system runtime (not bundled)"
+        )
+        logical_path = "/" + candidate.relative_to(sysroot).as_posix() if sysroot != Path("/") else str(candidate)
+        record["path"] = logical_path
         dependencies[name] = record
         queue.extend(record["needed"])
     if not any(record["glibc_required"] for record in records.values()):
@@ -240,11 +329,13 @@ def audit_payload(payload, cwd, env):
     return {"payload": records, "dependencies": dependencies, "glibc_ceiling": "2.36"}
 
 
-def build_ffmpeg(workspace, jobs):
+def build_ffmpeg(workspace, jobs, sysroot=Path("/")):
     source = workspace / "ffmpeg"
     kernel = workspace / "kernel"
     if not (source / "configure").is_file() or not (kernel / "Makefile").is_file():
         raise RuntimeError("workspace must contain ffmpeg/configure and kernel/Makefile")
+    if sysroot != Path("/") and not sysroot.is_dir():
+        raise RuntimeError(f"sysroot directory does not exist: {sysroot}")
     version = source_version(source)
     output = workspace / "out/ffmpeg"
     build = output / "build"
@@ -262,11 +353,20 @@ def build_ffmpeg(workspace, jobs):
                  metadata, licenses, output / "tmp", output / "home", kernel_build):
         path.mkdir(parents=True, exist_ok=True)
     env = build_environment()
+    pkgconfig_libdir = (
+        f"{sysroot / 'usr/lib/aarch64-linux-gnu/pkgconfig'}:{sysroot / 'usr/share/pkgconfig'}"
+        if sysroot != Path("/")
+        else "/usr/lib/aarch64-linux-gnu/pkgconfig"
+    )
     env.update({
         "HOME": str(output / "home"), "TMPDIR": str(output / "tmp"),
-        "PKG_CONFIG_PATH": "", "PKG_CONFIG_LIBDIR": "/usr/lib/aarch64-linux-gnu/pkgconfig",
-        "PKG_CONFIG_SYSROOT_DIR": "/",
+        "PKG_CONFIG_PATH": "", "PKG_CONFIG_LIBDIR": pkgconfig_libdir,
+        "PKG_CONFIG_SYSROOT_DIR": str(sysroot),
     })
+    if sysroot != Path("/"):
+        wrappers = output / "tmp/wrappers"
+        create_sysroot_wrappers(wrappers, sysroot)
+        env["PATH"] = f"{wrappers}:{env['PATH']}"
     if "SOURCE_DATE_EPOCH" in os.environ:
         env["SOURCE_DATE_EPOCH"] = os.environ["SOURCE_DATE_EPOCH"]
     compiler = run(["aarch64-linux-gnu-gcc", "-dumpfullversion"], cwd=build, env=env, capture=True).strip()
@@ -287,10 +387,19 @@ def build_ffmpeg(workspace, jobs):
                            '_Static_assert(_IOC_TYPE(VIDIOC_HISTB_VPSS_DEI) == \'V\', "ioctl type");\n'
                            '_Static_assert(_IOC_SIZE(VIDIOC_HISTB_VPSS_DEI) == sizeof(struct histb_vpss_dei_request), "ioctl ABI");\n'
                            'int main(void) { return 0; }\n')
-    run(["aarch64-linux-gnu-gcc", "--sysroot=/", f"-I{uapi / 'include'}", "-c", ioctl_probe,
-         "-o", output / "tmp/vpss-uapi.o"], cwd=build, env=env)
+    probe_cmd = ["aarch64-linux-gnu-gcc", f"-I{uapi / 'include'}", "-c", ioctl_probe,
+                 "-o", output / "tmp/vpss-uapi.o"]
+    if sysroot == Path("/"):
+        probe_cmd.insert(1, "--sysroot=/")
+    run(probe_cmd, cwd=build, env=env)
     ioctl_probe.unlink()
     (output / "tmp/vpss-uapi.o").unlink()
+    expected_libdirs = (
+        "/usr/lib/aarch64-linux-gnu",
+        "/lib/aarch64-linux-gnu",
+        str(sysroot / "usr/lib/aarch64-linux-gnu"),
+        str(sysroot / "lib/aarch64-linux-gnu"),
+    )
     packages = {}
     for package in ("libdrm", "libudev"):
         packages[package] = {
@@ -298,13 +407,28 @@ def build_ffmpeg(workspace, jobs):
             "flags": run(["pkg-config", "--cflags", "--libs", package], cwd=build, env=env, capture=True).strip(),
             "libdir": run(["pkg-config", "--variable=libdir", package], cwd=build, env=env, capture=True).strip(),
         }
-        if packages[package]["libdir"] not in ("/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu"):
+        if packages[package]["libdir"] not in expected_libdirs:
             raise RuntimeError(f"pkg-config selected a non-ARM64 {package}: {packages[package]}")
     # Bare <drm_fourcc.h> must resolve to this kernel's export before the
     # pkg-config libdrm include directory; <drm/histb_drm.h> uses the same
     # definitions. Keep pkg-config flags for system libdrm's userspace APIs.
-    flags = (f"-I../../uapi/include -I../../uapi/include/drm -ffile-prefix-map={workspace}=. "
-             f"-fmacro-prefix-map={workspace}=. -fdebug-prefix-map={workspace}=.")
+    flag_parts = [
+        "-I../../uapi/include",
+        "-I../../uapi/include/drm",
+        f"-ffile-prefix-map={workspace}=.",
+        f"-fmacro-prefix-map={workspace}=.",
+        f"-fdebug-prefix-map={workspace}=.",
+        f"-Wa,--debug-prefix-map={workspace}=.",
+        "-fno-record-gcc-switches",
+    ]
+    if sysroot != Path("/"):
+        flag_parts.extend([
+            f"-ffile-prefix-map={sysroot}=/",
+            f"-fmacro-prefix-map={sysroot}=/",
+            f"-fdebug-prefix-map={sysroot}=/",
+            f"-Wa,--debug-prefix-map={sysroot}=/",
+        ])
+    flags = " ".join(flag_parts)
     env.update({"CFLAGS": flags, "CXXFLAGS": flags, "ASFLAGS": flags})
     # Linker response files avoid both shell expansion and Make's additional
     # eval expansion when shared-library rules are generated.
@@ -322,7 +446,9 @@ def build_ffmpeg(workspace, jobs):
         "--enable-cross-compile", "--cc=aarch64-linux-gnu-gcc", "--cxx=aarch64-linux-gnu-g++",
         "--host-cc=gcc", "--ar=aarch64-linux-gnu-ar", "--nm=aarch64-linux-gnu-nm",
         "--ranlib=aarch64-linux-gnu-ranlib", "--strip=aarch64-linux-gnu-strip",
-        "--pkg-config=pkg-config", "--sysroot=/", "--extra-libs=-ludev", "--disable-everything",
+        "--pkg-config=pkg-config",
+        *(("--sysroot=/",) if sysroot == Path("/") else ()),
+        "--extra-libs=-ludev", "--disable-everything",
         "--disable-autodetect", "--enable-ffmpeg", "--enable-ffprobe",
         *(f"--enable-{name}" for name in LIBRARIES),
         "--enable-gpl", "--enable-version3", "--enable-shared", "--disable-static",
@@ -332,14 +458,16 @@ def build_ffmpeg(workspace, jobs):
         *(f"--enable-{kind}={names}" for kind, names in FEATURES.items()),
     ]
     run(configure, cwd=build, env=env)
-    configuration = check_configuration(build, workspace)
+    configuration = check_configuration(build, workspace, sysroot)
     # Set the source release explicitly: a source snapshot nested in a new Git
     # repository must not inherit the enclosing repository's unrelated version.
     run(["make", f"-j{jobs}", f"REVISION={version}"], cwd=build, env=env)
     run(["make", f"DESTDIR={stage}", f"REVISION={version}", "install"], cwd=build, env=env)
     installed = stage / "usr/local"
     for name in ("ffmpeg", "ffprobe"):
-        shutil.copy2(installed / "bin" / name, payload / "bin" / f"hivxe-{name}")
+        dest = payload / "bin" / f"hivxe-{name}"
+        shutil.copy2(installed / "bin" / name, dest)
+        run(["aarch64-linux-gnu-strip", "--strip-all", dest], cwd=build, env=env)
     private = payload / "lib/hivxe-ffmpeg"
     for library in LIBRARIES:
         candidates = sorted((installed / "lib/hivxe-ffmpeg").glob(f"lib{library}.so.*"))
@@ -352,22 +480,25 @@ def build_ffmpeg(workspace, jobs):
                     raise RuntimeError(f"Unexpected library symlink target: {path} -> {target_name}")
                 (private / path.name).symlink_to(target_name)
             else:
-                shutil.copy2(path, private / path.name)
-    abi = audit_payload(payload, build, env)
+                dest = private / path.name
+                shutil.copy2(path, dest)
+                run(["aarch64-linux-gnu-strip", "--strip-unneeded", dest], cwd=build, env=env)
+    abi = audit_payload(payload, build, env, sysroot)
     write_json(metadata / "ABI.json", abi)
     (metadata / "CONFIGURATION.txt").write_text("FFMPEG_CONFIGURATION=" + configuration + "\n")
     shutil.copy2(build / "config.h", metadata / "config.h")
     shutil.copy2(build / "config_components.h", metadata / "config_components.h")
     shutil.copy2(build / "libavutil/ffversion.h", metadata / "ffversion.h")
-    (metadata / "APT-PACKAGES.txt").write_text(run(
-        ["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\t${Architecture}\n",
-         "gcc-aarch64-linux-gnu", "g++-aarch64-linux-gnu", "libc6:arm64",
-         "libdrm-dev:arm64", "libudev-dev:arm64"], cwd=build, env=env, capture=True))
+    apt_query = ["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\t${Architecture}\n",
+                 "gcc-aarch64-linux-gnu", "g++-aarch64-linux-gnu"]
+    if sysroot == Path("/"):
+        apt_query += ["libc6:arm64", "libdrm-dev:arm64", "libudev-dev:arm64"]
+    (metadata / "APT-PACKAGES.txt").write_text(run(apt_query, cwd=build, env=env, capture=True))
     source_digest = hash_tree(source, metadata / "SOURCE-SHA256SUMS")
     uapi_digest = hash_tree(uapi, metadata / "UAPI-SHA256SUMS")
     kernel_version = run(["make", "-s", "-C", kernel, f"O={kernel_build}", "ARCH=arm64",
                           "kernelversion"], cwd=build, env=env, capture=True).strip()
-    write_json(metadata / "BUILD.json", {
+    build_meta = sanitize_host_paths({
         "ffmpeg_source_version": version,
         "ffmpeg_built_version_header": (build / "libavutil/ffversion.h").read_text(),
         "source_manifest_sha256": source_digest, "kernel_version": kernel_version,
@@ -379,9 +510,13 @@ def build_ffmpeg(workspace, jobs):
                                        "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR")},
         "linker_response_files": runpath_flags,
         "make_revision": version, "target": target, "gcc": compiler, "g++": cxx,
-        "build_dependencies": "host apt tools and ARM64 multiarch development packages",
+        "build_dependencies": (
+            "host cross-compiler and external Debian 12 ARM64 sysroot"
+            if sysroot != Path("/")
+            else "host apt tools and ARM64 multiarch development packages"
+        ),
         "dependency_pkg_config": packages,
-        "runtime": "AArch64 Linux with system libdrm/libudev; GLIBC <= 2.36 (build on Debian 12 for Debian 12/13 compatibility)",
+        "runtime": "AArch64 Linux with system libdrm/libudev; GLIBC <= 2.36 (build on Debian 12 or with Debian 12 sysroot for Debian 12/13 compatibility)",
         "source_location": "workspace/ffmpeg (publish the complete matching source tree with this payload)",
         "payload_license": "GPL-3.0-or-later (--enable-gpl --enable-version3), with retained third-party notices",
         "build_scripts_license": "GPL-2.0-only; separate from the generated FFmpeg payload's license",
@@ -391,8 +526,10 @@ def build_ffmpeg(workspace, jobs):
                            "Source and UAPI hash manifests identify inputs; they are not source delivery or a written offer. "
                            "Retain third-party notices and document modifications to IJG-derived files.",
         "third_party_notice_index": "licenses/THIRD-PARTY-NOTICES.json",
-    })
+    }, workspace, sysroot)
+    write_json(metadata / "BUILD.json", build_meta)
     collect_licenses(source, licenses)
+    audit_no_host_paths((payload, metadata), workspace, sysroot)
     sums = []
     for root in (payload, metadata, licenses):
         for path in sorted(root.rglob("*")):
@@ -407,11 +544,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--jobs", type=int, required=True)
+    parser.add_argument("--sysroot", type=Path, default=Path("/"),
+                        help="ARM64 target sysroot (default /; pass a Debian 12 bookworm sysroot when building on Debian 13)")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     try:
-        build_ffmpeg(args.workspace.resolve(), args.jobs)
+        build_ffmpeg(args.workspace.resolve(), args.jobs, args.sysroot.resolve())
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f"ffmpeg: {error}", file=sys.stderr)
         return 1
