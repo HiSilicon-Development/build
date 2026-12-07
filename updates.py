@@ -232,10 +232,12 @@ def verify_source_inputs(metadata: dict, board: str, dtbs: list[Path]) -> None:
     elif board == "cm311-5s":
         required.add("kernel/arch/arm64/configs/cm311_5s_defconfig")
         required.update("kernel/arch/arm64/boot/dts/goke/" + dtb.with_suffix(".dts").name for dtb in dtbs)
+        if metadata.get("el3_runtime") == "tf-a-bl31":
+            required.update("tf-a/" + rel for rel in kernel.tfa_plat_sources(board))
     else:
         required.add("scripts/boot/hi3798cv200-arm32-to-arm64-bundle.S")
         if metadata.get("el3_runtime") == "tf-a-bl31":
-            required.update("tf-a/" + rel for rel in kernel.TFA_PLAT_SOURCES)
+            required.update("tf-a/" + rel for rel in kernel.tfa_plat_sources(board))
         else:
             required.add("scripts/boot/hi3798cv200-arm64-linux-entry.S")
         config = "hg680ka_mv310_defconfig" if board == "hg680ka" else "hi3798cv200_defconfig"
