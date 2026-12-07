@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+/boot/*.bin
+!/boot/hi3798cv200-pm-c51.bin
