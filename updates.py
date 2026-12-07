@@ -240,9 +240,11 @@ def verify_source_inputs(metadata: dict, board: str, dtbs: list[Path]) -> None:
             required.update("tf-a/" + rel for rel in kernel.tfa_plat_sources(board))
         else:
             required.add("scripts/boot/hi3798cv200-arm64-linux-entry.S")
-        config = "hg680ka_mv310_defconfig" if board == "hg680ka" else "hi3798cv200_defconfig"
-        required.add("kernel/arch/arm64/configs/" + config)
-        if board != "hg680ka":
+        if board in kernel.MV310_BOARDS:
+            required.add("kernel/arch/arm64/configs/hi3798mv310_defconfig")
+            required.add(f"kernel/arch/arm64/configs/{board}_defconfig")
+        else:
+            required.add("kernel/arch/arm64/configs/hi3798cv200_defconfig")
             required.add(f"kernel/arch/arm64/configs/dvbip_{board}_defconfig")
         required.update("kernel/arch/arm64/boot/dts/hisilicon/" + dtb.with_suffix(".dts").name for dtb in dtbs)
     require(required <= inputs.keys(), "source input hashes lack required board/build inputs")
@@ -267,8 +269,8 @@ def prepare_build(kernel_output: Path, kernel_source: Path, board: str, variants
         prefix, expected_soc, expected_mode = "-cm311-3", "mso9385", "mboot"
     elif board == "cm311-5s":
         prefix, expected_soc, expected_mode = "-cm311-5s", "gk6323v100c", "uboot"
-    elif board == "hg680ka":
-        prefix, expected_soc, expected_mode = "-hg680ka-mv310", "hi3798mv310", "flashboot"
+    elif board in kernel.MV310_BOARDS:
+        prefix, expected_soc, expected_mode = f"-{board}-mv310", "hi3798mv310", "flashboot"
     else:
         prefix, expected_soc, expected_mode = "-dvbip-" + board, "hi3798cv200", "flashboot"
     require(isinstance(release, str) and len(release) < 64 and release.startswith(version)
@@ -282,7 +284,7 @@ def prepare_build(kernel_output: Path, kernel_source: Path, board: str, variants
     if board in ("cm311-3", "cm311-5s"):
         require(cfg.get("CONFIG_LOCALVERSION") == f'"{release[len(version):]}"', "kernel config LOCALVERSION mismatch")
     else:
-        kernel.validate_config(source / "kernel.config", release[len(version):], board == "hg680ka")
+        kernel.validate_config(source / "kernel.config", release[len(version):], board in kernel.MV310_BOARDS)
     max_img = kernel.CM311_BL31 - kernel.CM311_LOAD if board == "cm311-5s" else 0x10000000 - 0x02000000
     kernel.validate_image(source / "Image", max_runtime_size=max_img)
     entries = {}
@@ -339,7 +341,7 @@ def prepare_build(kernel_output: Path, kernel_source: Path, board: str, variants
             require(isinstance(details, dict), f"missing requested RF variant: {variant}")
             require(details.get("container") in sums and details.get("dtb") in sums, "unbound DTB/container input")
             container, dtb = input_file(source, details["container"]), input_file(source, details["dtb"])
-            expected_dtb = kernel.DTBS_1004[variant] if board == "1004" else "hi3798mv310-hg680ka.dtb" if board == "hg680ka" else f"hi3798cv200-dvbip-{board}.dtb"
+            expected_dtb = kernel.DTBS_1004[variant] if board == "1004" else f"hi3798mv310-{board}.dtb" if board in kernel.MV310_BOARDS else f"hi3798cv200-dvbip-{board}.dtb"
             expected_parent = PurePosixPath("variants", variant) if board == "1004" else PurePosixPath(".")
             require(details["dtb"] == (expected_parent / expected_dtb).as_posix(), "DTB path/profile mismatch")
             kernel.validate_dtb(dtb, board, variant if board == "1004" else None)
