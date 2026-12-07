@@ -27,7 +27,8 @@ import sys
 import zlib
 
 CV200_BOARDS = ("1001", "1002", "1004", "1006")
-BOARDS = (*CV200_BOARDS, "hg680ka", "cm311-5s", "cm311-3")
+MV310_BOARDS = ("hg680ka", "hg680kb")
+BOARDS = (*CV200_BOARDS, *MV310_BOARDS, "cm311-5s", "cm311-3")
 DTBS_1004 = {
     "mxl214": "hi3798cv200-dvbip-1004-mxl214.dtb",
     "r858": "hi3798cv200-dvbip-1004-r858.dtb",
@@ -36,7 +37,7 @@ BOARD_ALIASES = {
     "1004-mxl214": ("1004", "mxl214"),
     "1004-r858": ("1004", "r858"),
 }
-BOARD_CHOICES = ("1001", "1002", "1004", "1004-mxl214", "1004-r858", "1006", "hg680ka", "cm311-5s", "cm311-3")
+BOARD_CHOICES = ("1001", "1002", "1004", "1004-mxl214", "1004-r858", "1006", "hg680ka", "hg680kb", "cm311-5s", "cm311-3")
 EXPECTED_MODELS = {
     ("1001", None): "Gehua DVB-IP1001",
     ("1002", None): "Gehua DVB-IP1002",
@@ -44,6 +45,7 @@ EXPECTED_MODELS = {
     ("1004", "r858"): "Gehua DVB-IP1004 (R858)",
     ("1006", None): "Gehua DVB-IP1006",
     ("hg680ka", None): "FiberHome HG680-KA",
+    ("hg680kb", None): "FiberHome HG680-KB",
     ("cm311-3", None): "China Mobile CM311-3 (MStar MSO9385)",
 }
 MIB = 1024 * 1024
@@ -62,6 +64,7 @@ TFA_PLAT_FOR_BOARD = {
     "1004": "dvbip",
     "1006": "dvbip",
     "hg680ka": "hi3798mv310",
+    "hg680kb": "hi3798mv310",
     "cm311-5s": "gk6323v100c",
 }
 TFA_PLAT_SOURCES_BY_PLAT = {
@@ -120,6 +123,12 @@ HG680KA_BOOTARGS = (
     "root=/dev/mmcblk0p5 rootfstype=ext4 rootwait rw "
     "blkdevparts=mmcblk0:4M(fastboot),4M(bootargs),1M(hwconfig),16M(kernel),-(rootfs) "
     "mem=1G loglevel=4 clk_ignore_unused fw_devlink=off net.ifnames=0"
+)
+HG680KB_BOOTARGS = (
+    "console=tty1 console=ttyAMA0,115200 "
+    "root=/dev/mmcblk0p5 rootfstype=ext4 rootwait rw "
+    "blkdevparts=mmcblk0:4M(fastboot),4M(bootargs),1M(hwconfig),16M(kernel),-(rootfs) "
+    "loglevel=4 clk_ignore_unused fw_devlink=off net.ifnames=0"
 )
 CM311_5S_BOOTARGS = (
     "earlycon=pl011,0xf8b00000 console=ttyAMA0,115200n8 "
@@ -274,11 +283,11 @@ def validate_dtb(path: Path, board: str, variant: str | None = None) -> str:
         require(not any(arg.startswith("rdinit=") or arg == "maxcpus=1" for arg in bootargs.split()),
                 "RAM diagnostics found in CM311-3 DTB")
         return "mso9385"
-    soc = "hi3798mv310" if board == "hg680ka" else "hi3798cv200"
+    soc = "hi3798mv310" if board in MV310_BOARDS else "hi3798cv200"
     require("hisilicon," + soc in compatibles, f"DTB SoC mismatch for {board}")
-    expected = "fiberhome,hg680-ka" if board == "hg680ka" else "dvbip," + board
+    expected = ("fiberhome,hg680-" + board[-2:]) if board in MV310_BOARDS else "dvbip," + board
     alternatives = {expected}
-    if board != "hg680ka":
+    if board not in MV310_BOARDS:
         alternatives.add("hisilicon,hi3798cv200-ip" + board)
     require(bool(alternatives.intersection(compatibles)), f"DTB board mismatch for {board}")
     if board == "1004" and variant is not None:
@@ -292,6 +301,8 @@ def validate_dtb(path: Path, board: str, variant: str | None = None) -> str:
     bootargs = run(["fdtget", "-t", "s", path, "/chosen", "bootargs"], capture=True).strip()
     if board == "hg680ka":
         require(bootargs == HG680KA_BOOTARGS, "HG680-KA flashboot bootargs mismatch")
+    elif board == "hg680kb":
+        require(bootargs == HG680KB_BOOTARGS, "HG680-KB flashboot bootargs mismatch")
     else:
         root = "6" if board == "1004" else "5"
         require(f"root=/dev/mmcblk0p{root}" in bootargs.split(), "DTB root partition mismatch")
@@ -339,7 +350,7 @@ def dtb_reserved_size(dtb: Path, node: str, expected_addr: int) -> int:
 
 
 def dtb_smp_firmware_size(dtb: Path, board: str = "1001") -> int:
-    node = ("/reserved-memory/handoff@11000000" if board == "hg680ka"
+    node = ("/reserved-memory/handoff@11000000" if board in MV310_BOARDS
             else "/reserved-memory/smp-firmware@11000000")
     return dtb_reserved_size(dtb, node, 0x11000000)
 
@@ -472,7 +483,7 @@ def build_cvpm(boot: Path, directory: Path, defines: list[str], c51: bytes) -> N
 def build_bundle(image: Path, dtb: Path, board: str, directory: Path, boot: Path,
                  c51: bytes | None = None, *, el3: str = "legacy",
                  tfa_dir: Path | None = None, jobs: int = 1) -> tuple[Path, list[str]]:
-    flags = ["-DHISTB_HI3798MV310=1"] if board == "hg680ka" else []
+    flags = ["-DHISTB_HI3798MV310=1"] if board in MV310_BOARDS else []
     if board == "1002":
         flags.append("-DDVBIP_IP1002_PRE_SMP_APLL_1200=1")
     deep_pm = cvpm_enabled(dtb)
@@ -480,7 +491,7 @@ def build_bundle(image: Path, dtb: Path, board: str, directory: Path, boot: Path
         require(board in CV200_BOARDS,
                 "CVPM firmware requires a DVBIP Hi3798CV200 board")
         flags.append("-DHISTB_CV200_DEEP_PM=1")
-    use_tfa = el3 == "tfa" and board in (*CV200_BOARDS, "hg680ka")
+    use_tfa = el3 == "tfa" and board in (*CV200_BOARDS, *MV310_BOARDS)
     if use_tfa:
         require(tfa_dir is not None,
                 "TF-A BL31 build requires workspace/tf-a (or pass --tfa-dir or --el3 legacy)")
@@ -520,7 +531,7 @@ def build_bundle(image: Path, dtb: Path, board: str, directory: Path, boot: Path
     run(["ld.lld", "-m", "armelf_linux_eabi", "--build-id=none", "-Ttext=0x12000000", "-e", "_start",
          f"-Map={directory / 'bundle.map'}", "-o", bundle_elf, bundle_object])
     run(["llvm-objcopy", "-O", "binary", bundle_elf, bundle_bin])
-    require(0 < bundle_bin.stat().st_size <= (64 if board == "hg680ka" else 16) * MIB,
+    require(0 < bundle_bin.stat().st_size <= (64 if board in MV310_BOARDS else 16) * MIB,
             "bundle exceeds its load window")
     (directory / "build-flags.txt").write_text("".join(flag + "\n" for flag in flags))
     return bundle_bin, flags
@@ -577,8 +588,8 @@ def package_container(board: str, directory: Path, uimage: bytes) -> tuple[str, 
         require(data[header_offset + 576:header_offset + 596] == identity, "Android container ID mismatch")
         kind = "generated compact Android/uImage" if compact else "trustedcore Android/uImage"
     else:
-        size = (16 if board == "hg680ka" else 11) * MIB
-        name = "kernel.img" if board == "hg680ka" else "recovery.img"
+        size = (16 if board in MV310_BOARDS else 11) * MIB
+        name = "kernel.img" if board in MV310_BOARDS else "recovery.img"
         payload_offset = 0
         require(len(uimage) <= size, f"uImage exceeds {name} capacity")
         data = bytearray(size)
@@ -694,7 +705,7 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
     stage.mkdir()
     for name in ("SHA256SUMS", "metadata.json"):
         output_file(directory / name, directory).unlink(missing_ok=True)
-    ec = board == "hg680ka"
+    ec = board in MV310_BOARDS
     config_dir = kernel / "arch/arm64/configs"
     if cm311:
         expected_prefix = "-cm311-5s"
@@ -709,12 +720,12 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
         dtb_vendor = "mstar"
         dtb_names = {"": "mstar-mso9385-cm311-3.dtb"}
     else:
-        expected_prefix = "-hg680ka-mv310" if ec else "-dvbip-" + board
-        base = config_dir / ("hg680ka_mv310_defconfig" if ec else "hi3798cv200_defconfig")
-        fragment = None if ec else config_dir / f"dvbip_{board}_defconfig"
+        expected_prefix = f"-{board}-mv310" if ec else "-dvbip-" + board
+        base = config_dir / ("hi3798mv310_defconfig" if ec else "hi3798cv200_defconfig")
+        fragment = config_dir / (f"{board}_defconfig" if ec else f"dvbip_{board}_defconfig")
         dtb_vendor = "hisilicon"
         dtb_names = {variant: DTBS_1004[variant] for variant in variants} if board == "1004" else {
-            "": "hi3798mv310-hg680ka.dtb" if ec else f"hi3798cv200-dvbip-{board}.dtb",
+            "": f"hi3798mv310-{board}.dtb" if ec else f"hi3798cv200-dvbip-{board}.dtb",
         }
     dts_dir = Path("arch/arm64/boot/dts") / dtb_vendor
     inputs = [kernel / "Makefile", base]
@@ -764,7 +775,8 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
         dtb = out / dts_dir / dtb_name
         # Change only the generated DTB, never the source DTS or any rootfs.
         if ec:
-            run(["fdtput", "-t", "s", dtb, "/chosen", "bootargs", HG680KA_BOOTARGS])
+            mv310_bootargs = HG680KA_BOOTARGS if board == "hg680ka" else HG680KB_BOOTARGS
+            run(["fdtput", "-t", "s", dtb, "/chosen", "bootargs", mv310_bootargs])
             if mv310_tfa:
                 patch_mv310_tfa_dtb(dtb)
         elif cm311:
@@ -978,7 +990,7 @@ def main() -> int:
     parser.add_argument("--el3", choices=("tfa", "legacy"), default="tfa",
                         help="EL3 runtime for DVB-IP100x CV200 boards (default: tfa)")
     parser.add_argument("--mv310-tfa", action="store_true",
-                        help="use TF-A BL31 (plat/hisilicon/hi3798mv310) with PSCI DTB overlay for hg680ka")
+                        help="use TF-A BL31 (plat/hisilicon/hi3798mv310) with PSCI DTB overlay for HG680-KA/KB")
     parser.add_argument("--cm311-5s-tfa", action="store_true",
                         help="also build TF-A BL31 (plat/hisilicon/gk6323v100c) as bl31.bin for cm311-5s")
     parser.add_argument("--tfa-dir", type=Path,
@@ -1002,7 +1014,7 @@ def main() -> int:
     tfa_plats: list[str] = []
     if args.el3 == "tfa" and any(board in CV200_BOARDS for board in boards):
         tfa_plats.append("dvbip")
-    if args.mv310_tfa and "hg680ka" in boards:
+    if args.mv310_tfa and any(board in MV310_BOARDS for board in boards):
         tfa_plats.append("hi3798mv310")
     if args.cm311_5s_tfa and "cm311-5s" in boards:
         tfa_plats.append("gk6323v100c")
