@@ -1,0 +1,237 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Online kernel, DTB and module updater for MStar MSO9385 (CM311-3).
+set -eu
+
+BOARD="@BOARD@"
+KERNEL_RELEASE="@RELEASE@"
+BOOT_FILE="@IMAGE@"
+BOOT_BYTES=@BYTES@
+BOOT_SHA="@SHA256@"
+DTB_FILE="@DTB_FILE@"
+DTB_BYTES=@DTB_BYTES@
+DTB_SHA="@DTB_SHA256@"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+REBOOT=0
+FORCE=0
+CHECK=0
+fail() { printf '错误: %s\n' "$*" >&2; exit 1; }
+usage() {
+    echo "用法: $0 [--check] [--reboot] [--force]"
+    echo '更新 CM311-3 (MSO9385) 的 dtb、boot 分区和内核模块；保留 MBOOT/MPOOL/tvconfig 与既有固件，默认不重启。'
+    echo '--check 只读预检：不安装、不生成依赖、不写块设备、不重启。'
+    echo '--force 仅跳过板型 compatible 检查；不能跳过分区布局、模块 ABI 或载荷校验。'
+}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --reboot) REBOOT=1; shift ;;
+        --force) FORCE=1; shift ;;
+        --check) CHECK=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; fail "未知参数: $1" ;;
+    esac
+done
+[ "$(id -u)" -eq 0 ] || fail '请在 root shell 中运行，或使用 sudo。'
+for command in python3 depmod modinfo blockdev readlink sha256sum dd stat install cp sync find cut; do
+    command -v "$command" >/dev/null 2>&1 || fail "缺少命令 $command（需要 Python3、coreutils、util-linux 和 kmod）。"
+done
+if [ "$REBOOT" -eq 1 ] && [ "$CHECK" -eq 0 ]; then
+    command -v reboot >/dev/null 2>&1 || fail '缺少 reboot 命令。'
+fi
+MODULES_SOURCE="$SCRIPT_DIR/modules/$KERNEL_RELEASE"
+MODULES_TARGET="/lib/modules/$KERNEL_RELEASE"
+
+echo '[1/7] 检测运行内核、目标内核和板型'
+RUNNING_RELEASE=$(uname -r)
+printf '  正在运行: %s\n  将要安装: %s\n  目标板型: %s (MSO9385)\n' "$RUNNING_RELEASE" "$KERNEL_RELEASE" "$BOARD"
+if [ "$RUNNING_RELEASE" = "$KERNEL_RELEASE" ]; then
+    echo '  同版本覆盖更新；新模块和内核仍需重启后生效。'
+else
+    echo '  跨版本更新；保留当前运行内核的模块，重启后再考虑清理。'
+fi
+
+echo '[2/7] 校验完整载荷、ARM64 模块和 PARTLABEL 分区布局'
+PART_INFO=$(python3 - "$SCRIPT_DIR" "$BOARD" "$KERNEL_RELEASE" "$BOOT_FILE" "$BOOT_BYTES" "$BOOT_SHA" "$DTB_FILE" "$DTB_BYTES" "$DTB_SHA" "$FORCE" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as stream:
+        for data in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(data)
+    return h.hexdigest()
+
+
+def main():
+    (script_dir, board, release, boot_file, boot_bytes, boot_sha,
+     dtb_file, dtb_bytes, dtb_sha, force_arg) = sys.argv[1:]
+    root = Path(script_dir).resolve()
+    boot_bytes, dtb_bytes, force = int(boot_bytes), int(dtb_bytes), force_arg == '1'
+
+    compat = Path('/sys/firmware/devicetree/base/compatible').read_bytes().split(b'\0')
+    compat = [c.decode('ascii', 'replace') for c in compat if c]
+    if not force:
+        require('cmcc,cm311-3' in compat and 'mstar,mso9385' in compat,
+                f'当前设备树不匹配 CM311-3 (MSO9385): {compat}')
+
+    manifest = json.loads((root / 'manifest.json').read_text())
+    require(manifest.get('board') == board and manifest.get('kernel_release') == release,
+            'manifest.json 与脚本参数不匹配')
+    require(manifest.get('kernel_container') == boot_file and manifest.get('kernel_sha256') == boot_sha
+            and manifest.get('kernel_bytes') == boot_bytes, 'manifest boot 摘要不匹配')
+    require(manifest.get('dtb') == dtb_file and manifest.get('dtb_sha256') == dtb_sha
+            and manifest.get('dtb_bytes') == dtb_bytes, 'manifest dtb 摘要不匹配')
+
+    sums_path = root / 'SHA256SUMS'
+    require(sums_path.is_file(), '缺少 SHA256SUMS')
+    expected = {}
+    for line in sums_path.read_text().splitlines():
+        m = re.fullmatch(r'([0-9a-f]{64})  (.+)', line)
+        require(m is not None, f'SHA256SUMS 格式无效: {line}')
+        expected[m.group(2)] = m.group(1)
+
+    actual_files = sorted(p.relative_to(root).as_posix() for p in root.rglob('*')
+                          if p.is_file() and p != sums_path)
+    require(set(actual_files) == set(expected), '包内文件集合与 SHA256SUMS 不一致')
+    for rel, exp in expected.items():
+        p = root / rel
+        require(not p.is_symlink() and digest(p) == exp, f'文件校验失败: {rel}')
+
+    boot_path, dtb_path = root / boot_file, root / dtb_file
+    require(boot_path.stat().st_size == boot_bytes and digest(boot_path) == boot_sha, 'boot.img 校验失败')
+    require(dtb_path.stat().st_size == dtb_bytes and digest(dtb_path) == dtb_sha, 'dtb 校验失败')
+
+    mod_root = root / 'modules' / release
+    ko_files = sorted(mod_root.rglob('*.ko'))
+    require(ko_files and len(ko_files) == manifest.get('module_count'), '内核模块数量与 manifest 不符')
+    for ko in ko_files:
+        hdr = ko.read_bytes()[:20]
+        require(hdr[:4] == b'\x7fELF' and hdr[4] == 2 and hdr[5] == 1 and hdr[18:20] == b'\xb7\x00',
+                f'非 AArch64 ELF 模块: {ko.name}')
+        vm = subprocess.check_output(['modinfo', '-F', 'vermagic', str(ko)], text=True).strip()
+        require(vm.startswith(release + ' '), f'模块 vermagic 不匹配 ({vm}): {ko.name}')
+
+    dtb_dev = Path('/dev/disk/by-partlabel/dtb').resolve(strict=True)
+    boot_dev = Path('/dev/disk/by-partlabel/boot').resolve(strict=True)
+    rootfs_dev = Path('/dev/disk/by-partlabel/rootfs').resolve(strict=True)
+    for dev in (dtb_dev, boot_dev, rootfs_dev):
+        require(stat.S_ISBLK(dev.stat().st_mode), f'不是块设备: {dev}')
+    require(dtb_dev != boot_dev and boot_dev != rootfs_dev and dtb_dev != rootfs_dev, '分区设备重叠')
+
+    def part_size(dev):
+        return int(subprocess.check_output(['blockdev', '--getsize64', str(dev)], text=True).strip())
+
+    def parent_disk(dev):
+        sys_node = (Path('/sys/class/block') / dev.name).resolve(strict=True)
+        return sys_node.parent.name
+
+    require(parent_disk(dtb_dev) == parent_disk(boot_dev) == parent_disk(rootfs_dev),
+            'dtb / boot / rootfs 不在同一块存储设备上')
+    dtb_part_bytes = part_size(dtb_dev)
+    boot_part_bytes = part_size(boot_dev)
+    require(dtb_part_bytes >= dtb_bytes, f'dtb 分区容量不足: {dtb_part_bytes} < {dtb_bytes}')
+    require(boot_part_bytes >= boot_bytes and boot_bytes <= 24 * 1024 * 1024,
+            f'boot 分区容量不足或超过 MBoot 24 MiB 读取上限: {boot_bytes}')
+
+    root_src = subprocess.check_output(['findmnt', '-nro', 'SOURCE', '/'], text=True).strip()
+    if root_src.startswith('/dev/'):
+        require(Path(root_src).resolve() == rootfs_dev, f'当前根分区不是 PARTLABEL=rootfs ({root_src})')
+
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        cols = line.split()
+        if len(cols) > 2:
+            maj_min = cols[2]
+            for dev in (dtb_dev, boot_dev):
+                st = dev.stat()
+                if maj_min == f'{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}':
+                    raise ValueError(f'目标内核分区处于挂载状态: {dev}')
+
+    print(f'  DTB 目标: {dtb_dev} ({dtb_part_bytes} 字节，将写入 {dtb_bytes} 字节)', file=sys.stderr)
+    print(f'  Boot 目标: {boot_dev} ({boot_part_bytes} 字节，将写入 {boot_bytes} 字节)', file=sys.stderr)
+    print(f'  全部 {len(expected)} 个文件 SHA256 和 {len(ko_files)} 个 ARM64 模块已通过预检。', file=sys.stderr)
+    print(f'{dtb_dev} {boot_dev}')
+
+
+try:
+    main()
+except Exception as err:
+    print(f'错误: {err}', file=sys.stderr)
+    raise SystemExit(1)
+PY
+)
+DTB_DEV=$(printf '%s\n' "$PART_INFO" | cut -d' ' -f1)
+BOOT_DEV=$(printf '%s\n' "$PART_INFO" | cut -d' ' -f2)
+
+echo '[3/7] 检查目标模块目录和已有版本，保留残留文件'
+if [ -d "$MODULES_TARGET" ]; then
+    echo "  已有目标目录: $MODULES_TARGET；仅覆盖包内文件，不删除目录。"
+else
+    echo "  将创建目标模块目录: $MODULES_TARGET"
+fi
+
+if [ "$CHECK" -eq 1 ]; then
+    echo '[4/7] --check：跳过模块安装'
+    echo '[5/7] --check：跳过 depmod'
+    echo '[6/7] --check：跳过 dtb 与 boot 分区写入和读回'
+    echo '[7/7] 只读预检通过；未安装、未写块设备、未重启。'
+    exit 0
+fi
+
+echo '[4/7] 覆盖安装内核模块，不更改 /lib/firmware'
+mkdir -p "$MODULES_TARGET"
+cp -a "$MODULES_SOURCE/." "$MODULES_TARGET/"
+
+echo '[5/7] 重新生成目标内核的模块依赖'
+depmod -a "$KERNEL_RELEASE"
+
+echo '[6/7] 写入 dtb 与 boot 分区并完整读回校验 SHA256'
+dd if="$SCRIPT_DIR/$DTB_FILE" of="$DTB_DEV" bs=4096 conv=fsync status=none
+dd if="$SCRIPT_DIR/$BOOT_FILE" of="$BOOT_DEV" bs=4096 conv=fsync status=none
+sync
+python3 - "$DTB_DEV" "$DTB_BYTES" "$DTB_SHA" "$BOOT_DEV" "$BOOT_BYTES" "$BOOT_SHA" <<'PY'
+import hashlib
+import sys
+
+
+def verify(dev, size, expected):
+    h = hashlib.sha256()
+    rem = int(size)
+    with open(dev, 'rb', buffering=0) as f:
+        while rem > 0:
+            chunk = f.read(min(1024 * 1024, rem))
+            if not chunk:
+                raise SystemExit(f'错误: 回读 {dev} 提前结束')
+            h.update(chunk)
+            rem -= len(chunk)
+    got = h.hexdigest()
+    if got != expected:
+        raise SystemExit(f'错误: {dev} 回读 SHA256 不匹配 ({got} != {expected})')
+
+
+verify(sys.argv[1], sys.argv[2], sys.argv[3])
+verify(sys.argv[4], sys.argv[5], sys.argv[6])
+PY
+
+echo '[7/7] 内核、DTB 和模块更新完成'
+echo "  当前仍在运行: $RUNNING_RELEASE"
+echo "  重启后应运行: $KERNEL_RELEASE"
+echo '  未修改 MBOOT、MPOOL（出厂 MAC/SN）、tvconfig、固件或系统配置。'
+if [ "$REBOOT" -eq 1 ]; then
+    echo '  按 --reboot 请求执行重启...'
+    reboot
+else
+    echo '  请自行重启以启用本次更新。'
+fi

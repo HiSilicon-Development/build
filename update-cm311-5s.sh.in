@@ -1,0 +1,317 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Online in-place kernel, DTB and module updater for Goke GK6323V100C (CM311-5S-ZG).
+set -eu
+
+BOARD="@BOARD@"
+KERNEL_RELEASE="@RELEASE@"
+BODY_FILE="@IMAGE@"
+BODY_BYTES=@BYTES@
+BODY_SHA="@SHA256@"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+REBOOT=0
+FORCE=0
+CHECK=0
+fail() { printf '错误: %s\n' "$*" >&2; exit 1; }
+usage() {
+    echo "用法: $0 [--check] [--reboot] [--force]"
+    echo '原地更新 CM311-5S-ZG 紧凑布局（mmcblk0p4 偏移 2 MiB 处的 DTB+uImage 与模块），保留 p1 Fastboot、p3 hwconfig、p4 前 2 MiB 本机 BL31 及末扇区记录。'
+    echo '--check 只读预检：不安装、不生成依赖、不写块设备、不重启。'
+    echo '--force 仅跳过板型 compatible 检查；不能跳过紧凑分区布局、BL31 记录、模块 ABI 或载荷校验。'
+}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --reboot) REBOOT=1; shift ;;
+        --force) FORCE=1; shift ;;
+        --check) CHECK=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; fail "未知参数: $1" ;;
+    esac
+done
+[ "$(id -u)" -eq 0 ] || fail '请在 root shell 中运行，或使用 sudo。'
+for command in python3 depmod modinfo sha256sum dd stat cp sync find; do
+    command -v "$command" >/dev/null 2>&1 || fail "缺少命令 $command（需要 Python3、coreutils 和 kmod）。"
+done
+if [ "$REBOOT" -eq 1 ] && [ "$CHECK" -eq 0 ]; then
+    command -v reboot >/dev/null 2>&1 || fail '缺少 reboot 命令。'
+fi
+MODULES_SOURCE="$SCRIPT_DIR/modules/$KERNEL_RELEASE"
+MODULES_TARGET="/lib/modules/$KERNEL_RELEASE"
+
+echo '[1/7] 检测运行内核、目标内核和板型'
+RUNNING_RELEASE=$(uname -r)
+printf '  正在运行: %s\n  将要安装: %s\n  目标板型: %s (GK6323V100C)\n' "$RUNNING_RELEASE" "$KERNEL_RELEASE" "$BOARD"
+if [ "$RUNNING_RELEASE" = "$KERNEL_RELEASE" ]; then
+    echo '  同版本覆盖更新；新模块和内核仍需重启后生效。'
+else
+    echo '  跨版本更新；保留当前运行内核的模块，重启后再考虑清理。'
+fi
+
+echo '[2/7] 校验载荷、ARM64 模块、紧凑分区布局与本机 BL31'
+python3 - "$SCRIPT_DIR" "$BOARD" "$KERNEL_RELEASE" "$BODY_FILE" "$BODY_BYTES" "$BODY_SHA" "$FORCE" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import subprocess
+import sys
+import zlib
+
+MIB = 1 << 20
+SECTOR = 512
+ENV_BYTES = 64 << 10
+ATF_SLOT = 2 * MIB
+DTB_SLOT = 64 << 10
+KERNEL_READ_BYTES = 8 * MIB
+BOOT_BYTES = 16 * MIB
+CM311_FACTORY_ATF_SHA256 = '59ed049d6f11ee82d8339c4404032e211da6abfd079ba8e3316d65f83923c83b'
+FIXED_BOOTCMD = (
+    'mmc read 0 0x08020000 0x1800 0x1000; '
+    'mmc read 0 0x00020000 0x2800 0x80; '
+    'mmc read 0 0x01000000 0x2880 0x4000; '
+    'bootm 0x01000000 - 0x00020000'
+)
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as stream:
+        for data in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(data)
+    return h.hexdigest()
+
+
+def parse_env(part, offset):
+    raw = part[offset:offset + ENV_BYTES]
+    entries, end, _ = raw[4:].partition(b'\0\0')
+    require(len(raw) == ENV_BYTES and end
+            and zlib.crc32(raw[4:]) == int.from_bytes(raw[:4], 'little'),
+            f'p2 bootargs 环境 CRC 或结束符无效 (offset={offset:#x})')
+    pairs = [e.split('=', 1) for e in entries.decode('ascii').split('\0')]
+    env = dict(pairs)
+    require(len(env) == len(pairs) and all(env), 'p2 bootargs 存在重复或空键')
+    return env
+
+
+def read_part(path, size):
+    data = subprocess.check_output(
+        ['dd', f'if={path}', 'bs=64K', f'count={size // ENV_BYTES}', 'iflag=direct,fullblock', 'status=none']
+    )
+    require(len(data) == size, f'读取 {path} 长度不足')
+    return data
+
+
+def main():
+    script_dir, board, release, body_file, body_bytes, body_sha, force_arg = sys.argv[1:]
+    root = Path(script_dir).resolve()
+    body_bytes, force = int(body_bytes), force_arg == '1'
+
+    compat = [c.decode('ascii', 'replace')
+              for c in Path('/sys/firmware/devicetree/base/compatible').read_bytes().split(b'\0') if c]
+    if not force:
+        require(compat == ['chinamobile,cm311-5s-zg', 'goke,gk6323v100c'],
+                f'当前设备树不匹配 CM311-5S-ZG: {compat}')
+
+    manifest = json.loads((root / 'manifest.json').read_text())
+    require(manifest.get('board') == board and manifest.get('kernel_release') == release,
+            'manifest.json 与脚本参数不匹配')
+    require(manifest.get('kernel_container') == body_file and manifest.get('kernel_sha256') == body_sha
+            and manifest.get('kernel_bytes') == body_bytes, 'manifest kernel-body 摘要不匹配')
+    require(DTB_SLOT < body_bytes <= DTB_SLOT + KERNEL_READ_BYTES,
+            f'kernel-body.bin 超出固定 64 KiB DTB + 8 MiB uImage 窗口: {body_bytes}')
+
+    sums_path = root / 'SHA256SUMS'
+    expected = {}
+    for line in sums_path.read_text().splitlines():
+        m = re.fullmatch(r'([0-9a-f]{64})  (.+)', line)
+        require(m is not None, f'SHA256SUMS 格式无效: {line}')
+        expected[m.group(2)] = m.group(1)
+    actual = sorted(p.relative_to(root).as_posix() for p in root.rglob('*')
+                    if p.is_file() and p != sums_path)
+    require(set(actual) == set(expected), '包内文件集合与 SHA256SUMS 不一致')
+    for rel, exp in expected.items():
+        p = root / rel
+        require(not p.is_symlink() and digest(p) == exp, f'文件校验失败: {rel}')
+
+    mod_root = root / 'modules' / release
+    ko_files = sorted(mod_root.rglob('*.ko'))
+    require(ko_files and len(ko_files) == manifest.get('module_count'), '内核模块数量不符')
+    for ko in ko_files:
+        hdr = ko.read_bytes()[:20]
+        require(hdr[:4] == b'\x7fELF' and hdr[4] == 2 and hdr[5] == 1 and hdr[18:20] == b'\xb7\x00',
+                f'非 AArch64 ELF 模块: {ko.name}')
+        vm = subprocess.check_output(['modinfo', '-F', 'vermagic', str(ko)], text=True).strip()
+        require(vm.startswith(release + ' '), f'模块 vermagic 不匹配 ({vm}): {ko.name}')
+
+    sys_blk = Path('/sys/class/block')
+    disk = (sys_blk / 'mmcblk0').resolve(strict=True)
+    require((disk / 'device/type').read_text().strip() == 'MMC'
+            and int((disk / 'queue/logical_block_size').read_text()) == SECTOR, '非标准 512B eMMC')
+    parts = {int((p / 'partition').read_text()) for p in disk.iterdir() if (p / 'partition').is_file()}
+    require(parts == {1, 2, 3, 4, 5}, f'不是 CM311-5S 紧凑 5 分区布局: {sorted(parts)}')
+    total_sectors = int((disk / 'size').read_text())
+    expected_sizes = (MIB, MIB, MIB, BOOT_BYTES, total_sectors * SECTOR - 19 * MIB)
+    start = 0
+    ids = []
+    for n, sz in enumerate(expected_sizes, 1):
+        node = (sys_blk / f'mmcblk0p{n}').resolve(strict=True)
+        info = Path(f'/dev/mmcblk0p{n}').stat()
+        dev = f'{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}'
+        require(node.parent == disk and stat.S_ISBLK(info.st_mode)
+                and (node / 'dev').read_text().strip() == dev
+                and int((node / 'start').read_text()) == start and sz > 0
+                and int((node / 'size').read_text()) == sz // SECTOR,
+                f'mmcblk0p{n} 分区几何尺寸不匹配紧凑布局')
+        ids.append(dev)
+        start += sz // SECTOR
+    root_mnt = subprocess.check_output(['findmnt', '-nro', 'MAJ:MIN,FSTYPE', '/'], text=True).split()
+    require(root_mnt == [ids[4], 'ext4'], f'根文件系统未挂载在紧凑布局 mmcblk0p5: {root_mnt}')
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        if line.split()[2] in (ids[1], ids[3]):
+            raise ValueError('p2 或 p4 处于挂载状态')
+
+    p2 = read_part('/dev/mmcblk0p2', MIB)
+    env0 = parse_env(p2, 0)
+    env1 = parse_env(p2, MIB // 2)
+    require(env0 == env1, 'p2 主备 bootargs 环境不一致')
+
+    p4 = read_part('/dev/mmcblk0p4', BOOT_BYTES)
+    record = p4[-SECTOR:]
+    atf_crc = zlib.crc32(p4[:ATF_SLOT])
+    valid_rec = record[:12] == b'GKBL31V1' + struct.pack('<I', atf_crc) and not any(record[12:])
+    valid_factory = not any(record) and hashlib.sha256(p4[:ATF_SLOT]).hexdigest() == CM311_FACTORY_ATF_SHA256
+    require(valid_rec or valid_factory, 'mmcblk0p4 未检测到有效的本机 BL31 搬迁记录')
+
+    env_action = '保持现有固定窗口 bootcmd' if env0.get('bootcmd') == FIXED_BOOTCMD else '将同步更新 p2 主备 bootcmd 为固定窗口模式'
+    print(f'  紧凑布局与本机 BL31 已确认（{env_action}）。', file=sys.stderr)
+    print(f'  写入目标: /dev/mmcblk0p4 偏移 2 MiB ({body_bytes} 字节)，不修改前 2 MiB BL31 与末扇区。', file=sys.stderr)
+    print(f'  全部 {len(expected)} 个文件 SHA256 和 {len(ko_files)} 个 ARM64 模块已通过预检。', file=sys.stderr)
+
+
+try:
+    main()
+except Exception as err:
+    print(f'错误: {err}', file=sys.stderr)
+    raise SystemExit(1)
+PY
+
+echo '[3/7] 检查目标模块目录和已有版本，保留残留文件'
+if [ -d "$MODULES_TARGET" ]; then
+    echo "  已有目标目录: $MODULES_TARGET；仅覆盖包内文件，不删除目录。"
+else
+    echo "  将创建目标模块目录: $MODULES_TARGET"
+fi
+
+if [ "$CHECK" -eq 1 ]; then
+    echo '[4/7] --check：跳过模块安装'
+    echo '[5/7] --check：跳过 depmod'
+    echo '[6/7] --check：跳过 p4 载荷写入和读回'
+    echo '[7/7] 只读预检通过；未安装、未写块设备、未重启。'
+    exit 0
+fi
+
+echo '[4/7] 覆盖安装内核模块，不更改 /lib/firmware'
+mkdir -p "$MODULES_TARGET"
+cp -a "$MODULES_SOURCE/." "$MODULES_TARGET/"
+
+echo '[5/7] 重新生成目标内核的模块依赖'
+depmod -a "$KERNEL_RELEASE"
+
+echo '[6/7] 写入 p4 偏移 2 MiB 载荷（按需更新 p2 bootcmd）并完整回读校验'
+python3 - "$SCRIPT_DIR/$BODY_FILE" "$BODY_BYTES" "$BODY_SHA" <<'PY'
+import hashlib
+import struct
+import subprocess
+import sys
+import zlib
+
+MIB = 1 << 20
+SECTOR = 512
+ENV_BYTES = 64 << 10
+ATF_SLOT = 2 * MIB
+BOOT_BYTES = 16 * MIB
+FIXED_BOOTCMD = (
+    'mmc read 0 0x08020000 0x1800 0x1000; '
+    'mmc read 0 0x00020000 0x2800 0x80; '
+    'mmc read 0 0x01000000 0x2880 0x4000; '
+    'bootm 0x01000000 - 0x00020000'
+)
+
+
+def read_part(path, size):
+    return subprocess.check_output(
+        ['dd', f'if={path}', 'bs=64K', f'count={size // ENV_BYTES}', 'iflag=direct,fullblock', 'status=none']
+    )
+
+
+def write_at(path, offset, data):
+    subprocess.run(
+        ['dd', f'of={path}', 'bs=64K', f'seek={offset}', 'iflag=fullblock',
+         'oflag=direct,seek_bytes', 'conv=notrunc,fsync', 'status=none'],
+        input=data, check=True,
+    )
+
+
+def encode_env(env):
+    body = ''.join(f'{k}={v}\0' for k, v in env.items()).encode('ascii') + b'\0'
+    if len(body) > ENV_BYTES - 4:
+        raise SystemExit('错误: U-Boot 环境超出 64 KiB')
+    body = body.ljust(ENV_BYTES - 4, b'\0')
+    return struct.pack('<I', zlib.crc32(body)) + body
+
+
+body_path, body_bytes, expected_sha = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+body = open(body_path, 'rb').read()
+if len(body) != body_bytes or hashlib.sha256(body).hexdigest() != expected_sha:
+    raise SystemExit('错误: kernel-body.bin 写入前校验失败')
+
+p4_before = read_part('/dev/mmcblk0p4', BOOT_BYTES)
+atf_before = hashlib.sha256(p4_before[:ATF_SLOT]).hexdigest()
+tail_before = p4_before[-SECTOR:]
+
+write_at('/dev/mmcblk0p4', ATF_SLOT, body)
+
+p4_after = read_part('/dev/mmcblk0p4', BOOT_BYTES)
+if hashlib.sha256(p4_after[:ATF_SLOT]).hexdigest() != atf_before or p4_after[-SECTOR:] != tail_before:
+    raise SystemExit('错误: 写入后检测到 p4 BL31 或末扇区发生变化，请勿重启！')
+got_body_sha = hashlib.sha256(p4_after[ATF_SLOT:ATF_SLOT + body_bytes]).hexdigest()
+if got_body_sha != expected_sha:
+    raise SystemExit(f'错误: p4 偏移 2 MiB 回读 SHA256 不匹配 ({got_body_sha} != {expected_sha})')
+
+p2 = read_part('/dev/mmcblk0p2', MIB)
+raw = p2[:ENV_BYTES]
+entries, _, _ = raw[4:].partition(b'\0\0')
+env = dict(e.split('=', 1) for e in entries.decode('ascii').split('\0'))
+if env.get('bootcmd') != FIXED_BOOTCMD:
+    for old_key in ('cm_atf', 'cm_dtb', 'cm_linux', 'cm_check'):
+        env.pop(old_key, None)
+    env['bootcmd'] = FIXED_BOOTCMD
+    encoded = encode_env(env)
+    # Write backup slot (+512 KiB) first, then primary slot (+0).
+    for off in (MIB // 2, 0):
+        write_at('/dev/mmcblk0p2', off, encoded)
+    p2_after = read_part('/dev/mmcblk0p2', MIB)
+    if p2_after[:ENV_BYTES] != encoded or p2_after[MIB // 2:MIB // 2 + ENV_BYTES] != encoded:
+        raise SystemExit('错误: p2 主备 bootargs 回读不匹配，请勿重启！')
+    print('  已同步更新 p2 主备 bootcmd 为固定窗口模式并通过回读校验。')
+PY
+sync
+
+echo '[7/7] 内核、DTB 和模块更新完成'
+echo "  当前仍在运行: $RUNNING_RELEASE"
+echo "  重启后应运行: $KERNEL_RELEASE"
+echo '  已保留 p1 Fastboot、p3 hwconfig、p4 本机 BL31 及既有固件。'
+if [ "$REBOOT" -eq 1 ]; then
+    echo '  按 --reboot 请求执行重启...'
+    reboot
+else
+    echo '  请自行重启以启用本次更新。'
+fi
