@@ -233,6 +233,7 @@ def verify_source_inputs(metadata: dict, board: str, dtbs: list[Path]) -> None:
         required.add("kernel/arch/arm64/configs/cm311_5s_defconfig")
         required.update("kernel/arch/arm64/boot/dts/goke/" + dtb.with_suffix(".dts").name for dtb in dtbs)
         if metadata.get("el3_runtime") == "tf-a-bl31":
+            required.add("scripts/boot/gk6323v100c-arm32-to-arm64-bundle.S")
             required.update("tf-a/" + rel for rel in kernel.tfa_plat_sources(board))
     else:
         required.add("scripts/boot/hi3798cv200-arm32-to-arm64-bundle.S")
