@@ -5,7 +5,7 @@
 Kernel sources come from workspace/kernel, handoff sources from scripts/boot.
 CV200 uses the bundled C51 by default; --c51-firmware selects a matching input.
 1004 shares Image/modules across independently packaged mxl214 and r858 RF variants.
-CM311-5S uses a native ARM64 uImage and its existing per-unit BL31.
+CM311-5S builds open-source TF-A BL31 and a standalone A32-to-A64 bundle alongside its ARM64 uImage.
 The build does not create a rootfs, access target devices, or download firmware.
 """
 from __future__ import annotations
@@ -537,27 +537,44 @@ def build_bundle(image: Path, dtb: Path, board: str, directory: Path, boot: Path
     return bundle_bin, flags
 
 
+def build_cm311_bundle(bl31: Path, dtb: Path, image: Path, directory: Path, boot: Path) -> Path:
+    bundle_object = output_file(directory / "cm311-bundle.o", directory)
+    bundle_elf = output_file(directory / "cm311-bundle.elf", directory)
+    bundle_bin = output_file(directory / "cm311-bundle.bin", directory)
+    output_file(directory / "cm311-bundle.map", directory)
+    defines = [f"-D{name}={json.dumps(str(path))}" for name, path in
+               (("ARM64_BL31_BIN", bl31), ("ARM64_DTB_BIN", dtb), ("ARM64_IMAGE_BIN", image))]
+    run(["clang", "--target=armv7a-linux-gnueabi", "-c", "-x", "assembler-with-cpp",
+         *defines, "-o", bundle_object, boot / "gk6323v100c-arm32-to-arm64-bundle.S"])
+    run(["ld.lld", "-m", "armelf_linux_eabi", "--build-id=none", "-Ttext=0x12000000", "-e", "_start",
+         f"-Map={directory / 'cm311-bundle.map'}", "-o", bundle_elf, bundle_object])
+    run(["llvm-objcopy", "-O", "binary", bundle_elf, bundle_bin])
+    require(0 < bundle_bin.stat().st_size <= 32 * MIB, "CM311-5S bundle exceeds load window")
+    return bundle_bin
+
+
 def make_uimage(payload: bytes, release: str, *, load_address: int, architecture: int,
-                compression: int = 1) -> bytes:
+                compression: int = 1, os_id: int = 5, kind: int = 2) -> bytes:
     body = gzip.compress(payload, compresslevel=9, mtime=0) if compression == 1 else payload
     name = ("Linux-" + release).encode("ascii")[:32].ljust(32, b"\0")
     header = struct.pack(">7I4B32s", 0x27051956, 0, 0, len(body), load_address, load_address,
-                         zlib.crc32(body) & 0xffffffff, 5, architecture, 2, compression, name)
+                         zlib.crc32(body) & 0xffffffff, os_id, architecture, kind, compression, name)
     header = header[:4] + struct.pack(">I", zlib.crc32(header) & 0xffffffff) + header[8:]
     return header + body
 
 
 def validate_uimage(data: bytes, payload: bytes, release: str, *,
-                    load_address: int, architecture: int, compression: int = 1) -> None:
+                    load_address: int, architecture: int, compression: int = 1,
+                    os_id: int = 5, kind: int = 2) -> None:
     require(len(data) >= 64, "truncated uImage header")
     fields = struct.unpack(">7I4B32s", data[:64])
-    magic, header_crc, _stamp, size, load, entry, data_crc, os_id, arch, kind, comp, name = fields
+    magic, header_crc, _stamp, size, load, entry, data_crc, got_os, arch, got_kind, comp, name = fields
     header = data[:4] + b"\0" * 4 + data[8:64]
     require(magic == 0x27051956 and zlib.crc32(header) & 0xffffffff == header_crc,
             "uImage header CRC mismatch")
     require(size == len(data) - 64 and zlib.crc32(data[64:]) & 0xffffffff == data_crc,
             "uImage data size/CRC mismatch")
-    require((load, entry, os_id, arch, kind, comp) == (load_address, load_address, 5, architecture, 2, compression),
+    require((load, entry, got_os, arch, got_kind, comp) == (load_address, load_address, os_id, architecture, kind, compression),
             "uImage execution metadata mismatch")
     require(name.rstrip(b"\0") == ("Linux-" + release).encode("ascii")[:32], "uImage name mismatch")
     decoded = gzip.decompress(data[64:]) if compression == 1 else data[64:]
@@ -800,12 +817,13 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
     all_flags = set()
     use_tfa = ((board in CV200_BOARDS and el3 == "tfa") or
                (ec and mv310_tfa) or
-               (cm311 and cm311_5s_tfa))
+               (cm311 and (el3 == "tfa" or cm311_5s_tfa)))
     board_el3 = "tfa" if use_tfa else "legacy"
     cm311_bl31_path: Path | None = None
+    cm311_bundle_uimage_path: Path | None = None
     if cm311 and use_tfa:
         require(tfa_dir is not None,
-                "CM311-5S TF-A BL31 build requires workspace/tf-a (or pass --tfa-dir)")
+                "CM311-5S TF-A BL31 build requires workspace/tf-a (or pass --tfa-dir or --el3 legacy)")
         tfa_work = output_directory(directory / "handoff", directory)
         built_bl31 = build_tfa_bl31(tfa_dir, tfa_work, board, jobs, None, False)
         cm311_bl31_path = output_file(directory / "bl31.bin", directory)
@@ -842,6 +860,19 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
         run(["dumpimage", "-l", uimage_path], capture=True)
         if cm311:
             container, kind = uimage_path.name, "gzip legacy ARM64 uImage"
+            if cm311_bl31_path is not None:
+                tfa_work = output_directory(directory / "handoff", directory)
+                cm311_bundle = build_cm311_bundle(cm311_bl31_path, dtb, image, tfa_work, boot)
+                bundle_payload = cm311_bundle.read_bytes()
+                bundle_uimage = make_uimage(bundle_payload, release, load_address=0x12000000,
+                                            architecture=2, compression=1, os_id=17, kind=1)
+                validate_uimage(bundle_uimage, bundle_payload, release, load_address=0x12000000,
+                                architecture=2, compression=1, os_id=17, kind=1)
+                require(len(bundle_uimage) <= 16 * MIB, "CM311-5S standalone bundle exceeds 16 MiB p4 partition")
+                cm311_bundle_uimage_path = output_file(destination / "kernel-bundle.uImage", destination)
+                cm311_bundle_uimage_path.write_bytes(bundle_uimage)
+                run(["dumpimage", "-l", cm311_bundle_uimage_path], capture=True)
+                names.append(cm311_bundle_uimage_path.relative_to(directory).as_posix())
         elif mso9385:
             dtb_bytes = dtb.read_bytes()
             uimage_dtb = uimage + dtb_bytes
@@ -886,6 +917,8 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
                 inputs.extend(boot / name for name in (
                     "hi3798cv200-pm.c", "hi3798cv200-pm.h", "hi3798cv200-pm.lds",
                     "hi3798cv200-pm-monitor.S", "hi3798cv200-pm-bridge.S"))
+    elif cm311 and use_tfa:
+        inputs.append(boot / "gk6323v100c-arm32-to-arm64-bundle.S")
     inputs.append(Path(__file__).resolve())
     update_tpl = "update-cm311-5s.sh.in" if cm311 else "update-cm311-3.sh.in" if mso9385 else "update.sh.in"
     inputs.extend(Path(__file__).with_name(name) for name in ("updates.py", update_tpl))
@@ -933,6 +966,10 @@ def build_board(workspace: Path, kernel: Path, board: str, jobs: int,
         if cm311_bl31_path is not None:
             metadata.update(bl31="bl31.bin", bl31_size=cm311_bl31_path.stat().st_size,
                             bl31_sha256=sha256(cm311_bl31_path))
+        if cm311_bundle_uimage_path is not None:
+            metadata.update(bundle_uimage=cm311_bundle_uimage_path.name,
+                            bundle_uimage_size=cm311_bundle_uimage_path.stat().st_size,
+                            bundle_uimage_sha256=sha256(cm311_bundle_uimage_path))
     elif mso9385:
         metadata.update(details, image="Image", modules="modules.tar.gz",
                         uimage_dtb="uImage-emmc-dtb", boot_firmware="factory MBoot")
@@ -988,11 +1025,11 @@ def main() -> int:
     parser.add_argument("--c51-firmware", type=Path,
                         help=f"matching C51 raw binary or BSP word array (default: {CV200_C51_DEFAULT})")
     parser.add_argument("--el3", choices=("tfa", "legacy"), default="tfa",
-                        help="EL3 runtime for DVB-IP100x CV200 boards (default: tfa)")
+                        help="EL3 runtime for CV200 and CM311-5S boards (default: tfa)")
     parser.add_argument("--mv310-tfa", action="store_true",
                         help="use TF-A BL31 (plat/hisilicon/hi3798mv310) with PSCI DTB overlay for HG680-KA/KB")
     parser.add_argument("--cm311-5s-tfa", action="store_true",
-                        help="also build TF-A BL31 (plat/hisilicon/gk6323v100c) as bl31.bin for cm311-5s")
+                        help="force TF-A BL31 and standalone A32 bundle for cm311-5s (enabled by default with --el3 tfa)")
     parser.add_argument("--tfa-dir", type=Path,
                         help="path to Trusted Firmware-A source with plat/hisilicon/<plat>")
     args = parser.parse_args()
@@ -1016,7 +1053,7 @@ def main() -> int:
         tfa_plats.append("dvbip")
     if args.mv310_tfa and any(board in MV310_BOARDS for board in boards):
         tfa_plats.append("hi3798mv310")
-    if args.cm311_5s_tfa and "cm311-5s" in boards:
+    if (args.el3 == "tfa" or args.cm311_5s_tfa) and "cm311-5s" in boards:
         tfa_plats.append("gk6323v100c")
     needs_tfa = bool(tfa_plats)
     try:
