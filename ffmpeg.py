@@ -20,15 +20,16 @@ FEATURES = {
                 "vp8_v4l2request,vp9_v4l2request"),
     "decoder": ("h264,hevc,mpeg1video,mpeg1_v4l2m2m,mpeg2video,mpeg4,mpeg4_v4l2m2m,"
                 "vc1,vc1_v4l2m2m,wmv3,wmv3_v4l2m2m,cavs,avs2_v4l2m2m,vp8,vp9,rawvideo,mp2,mp3,"
-                "ac3,eac3,aac,mjpeg,mjpeg_v4l2m2m,png_v4l2m2m,"
+                "ac3,eac3,aac,pcm_s16le,mjpeg,mjpeg_v4l2m2m,png_v4l2m2m,"
                 "vp6_v4l2m2m,vp6f_v4l2m2m,rv30_v4l2m2m,rv40_v4l2m2m"),
     "encoder": "h264_v4l2m2m,hevc_v4l2m2m,mjpeg_v4l2m2m,rawvideo,aac",
     "parser": "h264,hevc,mpegvideo,mpeg4video,vc1,cavsvideo,avs2,vp9,mjpeg,mpegaudio,ac3,aac,png",
     "demuxer": ("mpegts,mpegvideo,m4v,vc1,cavsvideo,avs2,matroska,ivf,mov,mjpeg,rawvideo,"
-                "h264,hevc,ac3,aac,mp3,image2,image_png_pipe,flv,ea,rm"),
-    "muxer": "mpegts,rawvideo,h264,hevc,null,framemd5",
+                "h264,hevc,ac3,aac,mp3,pcm_s16le,image2,image_png_pipe,flv,ea,rm"),
+    "muxer": "mpegts,rawvideo,h264,hevc,mjpeg,null,framemd5",
+    "indev": "v4l2",
     "protocol": "file,pipe",
-    "filter": "hivxedei,hivxebob,hivxescale,hwdownload,format,scale,null,fps,aresample",
+    "filter": "hivxedei,hivxebob,hivxescale,hwdownload,format,scale,setparams,null,fps,aresample",
 }
 LIBRARIES = ("avcodec", "avformat", "avdevice", "avfilter", "avutil", "swresample", "swscale")
 SYSTEM_LIBRARY_DIRS = (
