@@ -626,8 +626,21 @@ def stage_modules(make: list[object], stage: Path, out: Path, release: str, dest
     if board == "hg680ka":
         require(mt7668_dir is not None and mt7668_dir.is_dir() and (mt7668_dir / "Makefile").is_file(),
                 f"HG680-KA requires out-of-tree mt7668 driver directory (missing: {mt7668_dir})")
-        run([*make, f"-j{jobs}", f"M={mt7668_dir}", "modules"])
-        run([*make, f"M={mt7668_dir}", "modules_install",
+        kernel_src = Path(make[make.index("-C") + 1])
+        prefix_maps = []
+        for src_p, dst_p in (
+            (kernel_src, "."),
+            (kernel_src.resolve(), "."),
+            (mt7668_dir, "mt7668"),
+            (mt7668_dir.resolve(), "mt7668"),
+            (out, "."),
+        ):
+            prefix_maps.append(f"-ffile-prefix-map={src_p}={dst_p}")
+            prefix_maps.append(f"-fmacro-prefix-map={src_p}={dst_p}")
+        kcflags = " ".join(dict.fromkeys(prefix_maps))
+        run([*make, f"-j{jobs}", f"M={mt7668_dir}", f"KCFLAGS={kcflags}", "clean"])
+        run([*make, f"-j{jobs}", f"M={mt7668_dir}", f"KCFLAGS={kcflags}", "modules"])
+        run([*make, f"M={mt7668_dir}", f"KCFLAGS={kcflags}", "modules_install",
              f"INSTALL_MOD_PATH={stage}", "INSTALL_MOD_STRIP=", "DEPMOD=depmod"])
     modules = stage / "lib/modules"
     require(modules.is_dir() and not modules.is_symlink(), "missing module staging directory")
